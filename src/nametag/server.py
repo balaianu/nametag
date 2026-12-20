@@ -1,0 +1,199 @@
+"""Nametag MCP server.
+
+Thin transport layer over the store. The tool descriptions here are the user
+manual: the user of this system is an agent, often a cold one with no prior
+context, so every description states what the verb does, when to call it, and
+what it never does. Ambiguity in this file is a product defect, not a style
+issue.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+from mcp.server.mcpserver import MCPServer
+
+from nametag.store import NametagError, Store, default_db_path
+
+_store: Store | None = None
+
+
+def get_store() -> Store:
+    global _store
+    if _store is None:
+        _store = Store(os.environ.get("NAMETAG_DB") or default_db_path())
+    return _store
+
+
+mcp = MCPServer(
+    "nametag",
+    instructions=(
+        "Nametag is your own first-person social memory: a collection of who you have "
+        "met, what they are to you, and how you know it. Every write is your deliberate "
+        "act — nothing writes itself. stranger is never a stored value: an entity with "
+        "no relation is a stranger by definition. Entity references accept a uuid or an "
+        "exact display name."
+    ),
+)
+
+
+def _call(fn, *args, **kwargs):
+    """Uniform error shape: expected failures come back as data the agent can
+    read and correct, not as transport errors."""
+    try:
+        return fn(*args, **kwargs)
+    except NametagError as e:
+        return {"error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# reads
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def resolve(platform: str, platform_id: str) -> dict | None:
+    """Look up exactly one account token: the hot path when a message or event
+    names someone by handle or id. Returns the entity (uuid, kind, relation,
+    name) plus account provenance and sighting timestamps, or null if this
+    account is unknown to you. Read-only; missing entries are normal and mean
+    you have not observed this account yet — call observe if the sighting is
+    worth remembering."""
+    return _call(get_store().resolve, platform, platform_id)
+
+
+@mcp.tool()
+def recall(entity: str) -> dict:
+    """Pull the full tag for one entity: kind, relation, name, notes, all known
+    accounts, all edges in both directions, sighting timestamps. Use this when
+    you are about to interact with someone and want everything you know, or
+    when deciding whether your stance toward them has changed. Accepts a uuid
+    or exact display name."""
+    return _call(get_store().recall, entity)
+
+
+@mcp.tool()
+def lookup(text: str, limit: int = 10) -> list:
+    """Fuzzy search by display name or account handle fragment, for when you
+    remember part of a name or handle but not the exact platform and id.
+    Returns a compact list (uuid, kind, relation, name). Use resolve instead
+    when you have the exact platform and id — it is precise and cheaper."""
+    return _call(get_store().lookup, text, limit)
+
+
+@mcp.tool()
+def list_entities(kind: str | None = None, relation: str | None = None, limit: int = 50) -> list:
+    """Browse the collection, most recently seen first. Filter by kind
+    (human, agent, bot, service, unknown) and/or relation
+    (self, owner, kin, familiar, stranger). Use for orientation: who do I know,
+    who is familiar, who have I seen lately. Returns compact entries."""
+    return _call(get_store().list_entities, kind, relation, limit)
+
+
+# ---------------------------------------------------------------------------
+# writes
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def observe(platform: str, platform_id: str, kind: str | None = None, context: str | None = None) -> dict:
+    """Record that you noticed someone. First sighting creates a blank tag
+    (unknown name, stranger relation); repeats only thicken the timestamps.
+    Observation is always your own witnessing — for what others tell you, use
+    introduce or link instead. Optional context is kept as a first note on
+    creation only ('where I first noticed them'), so write it that way. Noticing
+    is cheap: observe freely when someone does something noticeable, and not at
+    all for background noise."""
+    return _call(get_store().observe, platform, platform_id, kind, context)
+
+
+@mcp.tool()
+def note(entity: str, text: str) -> dict:
+    """Write a diary note on an entity: how they prefer to be addressed, what
+    they care about, what happened between you. Notes accumulate and are never
+    overwritten — write them as dated observations, not summaries. This is your
+    own voice about them; facts asserted by others belong in edges or accounts
+    with the right provenance."""
+    return _call(get_store().note, entity, text)
+
+
+@mcp.tool()
+def name(entity: str, new_name: str) -> dict:
+    """Give or change an entity's display name. This is the christening act:
+    the name is yours to give, it means 'what I call them', and it is the most
+    personal verb in the collection. Renaming is allowed — beings change their
+    minds — and every naming is written to the event log with its predecessor.
+    Use introduce instead when someone tells you their name: that is their
+    assertion, not your christening."""
+    return _call(get_store().name, entity, new_name)
+
+
+@mcp.tool()
+def introduce(
+    platform: str,
+    platform_id: str,
+    entity_name: str,
+    kind: str,
+    provenance: str = "asserted",
+) -> dict:
+    """Record an introduction: someone presented themselves, or your owner
+    pointed someone out. Creates the entity with name and kind in one act. If
+    you had already observed this account as a blank tag, the tag is upgraded
+    in place — the 'oh, THAT's who that was' moment — never duplicated.
+    provenance: 'asserted' when the owner or the entity itself stated it,
+    'reported' when a third party told you, 'observed' is rare here. kind must
+    be one of: human, agent, bot, service, unknown."""
+    return _call(get_store().introduce, platform, platform_id, entity_name, kind, provenance)
+
+
+@mcp.tool()
+def link(entity: str, platform: str, platform_id: str, provenance: str = "observed") -> dict:
+    """Declare that an additional account belongs to an entity you already
+    know: 'this handle is also them'. If the account is already linked to a
+    DIFFERENT entity, the call fails and reports the conflict — two entities
+    turning out to be one is a merge, which is deliberately unsupported, so
+    investigate before acting. Never use link to move an account away from an
+    entity."""
+    return _call(get_store().link, entity, platform, platform_id, provenance)
+
+
+@mcp.tool()
+def graduate(entity: str, relation: str) -> dict:
+    """Change what an entity is to you: 'kin', 'familiar', or 'stranger'.
+    This is the opinion act — a relation is your stance, not a measurement, so
+    graduate when your judgment actually changes, never because a counter or a
+    threshold says so. Graduating back to stranger is honest and allowed.
+    self and owner are never graduation targets and cannot be changed here.
+    Every graduation is written to the event log."""
+    return _call(get_store().graduate, entity, relation)
+
+
+@mcp.tool()
+def relate(
+    subject: str,
+    object: str,
+    relation_type: str,
+    provenance: str = "observed",
+    reporter: str | None = None,
+) -> dict:
+    """Record a typed relation between two entities (neither need be you):
+    owns, serves, kin, friend, peer, co_present. Use this for the social graph
+    around you — 'this bot serves that person', 'these two are friends'.
+    Self-relations (familiar, self, owner) are not edge types; use graduate for
+    those. Repeat sightings of the same relation thicken it rather than
+    duplicating. provenance 'reported' requires naming the reporter."""
+    return _call(
+        get_store().relate, subject, object, relation_type, provenance, reporter
+    )
+
+
+def main():
+    db = os.environ.get("NAMETAG_DB") or default_db_path()
+    print(f"nametag: collection at {db}", file=sys.stderr)
+    get_store()
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

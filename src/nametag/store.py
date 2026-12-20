@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid as uuidlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,11 +124,29 @@ class NametagError(Exception):
     conflicting claim. The caller can read the message and correct course."""
 
 
+def _locked(fn):
+    """Serialize public store operations. The connection is shared across MCP
+    worker threads; an RLock is sufficient because verbs compose (introduce may
+    call _find, which reads) and the store is single-process by design."""
+
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
 class Store:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
+        # check_same_thread=False because MCP servers run tool calls on worker
+        # threads; the lock below serializes all access, which is correct for a
+        # single-process store and cheap at this scale.
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
@@ -218,6 +237,7 @@ class Store:
     # reads
     # ------------------------------------------------------------------
 
+    @_locked
     def resolve(self, platform: str, platform_id: str) -> dict | None:
         """Hot path: exact account token to entity. None on miss."""
         row = self.conn.execute(
@@ -237,6 +257,7 @@ class Store:
         }
         return out
 
+    @_locked
     def recall(self, ref: str) -> dict:
         """The full tag: everything known about one entity."""
         row = self._find(ref)
@@ -283,6 +304,7 @@ class Store:
         out["edges"] = edges
         return out
 
+    @_locked
     def lookup(self, text: str, limit: int = 10) -> list[dict]:
         """Fuzzy find by display name or account handle fragment."""
         like = f"%{text}%"
@@ -295,6 +317,7 @@ class Store:
         ).fetchall()
         return [self._compact(r) for r in rows]
 
+    @_locked
     def list_entities(
         self,
         kind: str | None = None,
@@ -332,6 +355,7 @@ class Store:
     # writes
     # ------------------------------------------------------------------
 
+    @_locked
     def observe(
         self,
         platform: str,
@@ -383,6 +407,7 @@ class Store:
         out["created"] = True
         return out
 
+    @_locked
     def note(self, ref: str, text: str) -> dict:
         """Diary write. Notes accumulate; they are never overwritten."""
         row = self._find(ref)
@@ -394,6 +419,7 @@ class Store:
         self.conn.commit()
         return {"uuid": note_uuid, "entity": row["uuid"], "created_at": now}
 
+    @_locked
     def name(self, ref: str, new_name: str) -> dict:
         """Christening. A display name is the being's to give and to change;
         the event log keeps the lineage."""
@@ -410,6 +436,7 @@ class Store:
         self.conn.commit()
         return {"entity": row["uuid"], "name": new_name, "changed": True, "previous": previous}
 
+    @_locked
     def introduce(
         self,
         platform: str,
@@ -483,6 +510,7 @@ class Store:
         out["upgraded"] = False
         return out
 
+    @_locked
     def link(
         self,
         ref: str,
@@ -523,6 +551,7 @@ class Store:
         self.conn.commit()
         return {"entity": row["uuid"], "linked": True}
 
+    @_locked
     def graduate(self, ref: str, relation: str) -> dict:
         """The opinion act. Relations are stances, not measurements; this is
         always deliberate. self and owner are never graduation targets —
@@ -556,6 +585,7 @@ class Store:
             "previous": previous,
         }
 
+    @_locked
     def relate(
         self,
         subject_ref: str,
