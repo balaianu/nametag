@@ -116,9 +116,11 @@ def observe(
 def note(entity: str, text: str) -> dict:
     """Write a diary note on an entity: how they prefer to be addressed, what
     they care about, what happened between you. Notes accumulate and are never
-    overwritten — write them as dated observations, not summaries. This is your
-    own voice about them; facts asserted by others belong in edges or accounts
-    with the right provenance."""
+    overwritten. Keep each note short and concise — one fact or observation per
+    note, a sentence or two at most. Verbose entries become noise you will not
+    skim later; if you have three things to say, write three notes. Facts
+    asserted by others belong in edges or accounts with the right provenance,
+    not in notes."""
     return _call(get_store().note, entity, text)
 
 

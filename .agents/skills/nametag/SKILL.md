@@ -18,7 +18,7 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 - `recall` when you are about to interact with someone and want everything you know about them.
 - `lookup` when you remember part of a name or handle but not the exact platform and id.
 - `list_entities` when you want orientation: who do I know, who is familiar, who have I seen lately.
-- `note` when you learn something about them worth keeping — preferences, history between you, how to address them.
+- `note` when you learn something about them worth keeping — one fact per note, a sentence or two, never an essay.
 - `introduce` when someone presents themselves or your owner points someone out — not when you decide what to call them.
 - `name` when *you* decide what to call them — the christening is yours, and it is the most personal verb here.
 - `link` when you realize two accounts are the same being — 'this handle is also them'.
@@ -32,7 +32,7 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 3. **Provenance is how you know, and it changes what a fact is worth.** `observed` is your own witnessing, `asserted` is what the owner or the entity itself stated, `reported` is third-party hearsay and requires naming the reporter. Never write hearsay as if you witnessed it.
 4. **self and owner are fixed points.** They exist from bootstrap, they are unique, and graduation can never touch them. Everything else is earned.
 5. **A conflict on `link` is information, not an error to route around.** If an account is already linked elsewhere, two entities may be one being — investigate, because merging is deliberately unsupported.
-6. **Notes are diary entries, not summaries.** They accumulate and are never overwritten — write them as dated observations in your own voice.
+6. **Notes are short or they are noise.** One fact or observation per note, a sentence or two at most — they accumulate and are never overwritten, so verbose entries become a diary you will not skim. Three things to say means three notes.
 7. **Entity references accept a uuid or an exact display name.** If a name is ambiguous you will be told — use the uuid, never guess.
 
 ## What this is not
