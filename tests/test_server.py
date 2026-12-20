@@ -9,7 +9,6 @@ import sys
 import pytest
 
 from nametag import server
-from nametag.store import Store
 
 
 @pytest.fixture

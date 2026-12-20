@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from nametag.store import NametagError, Store
@@ -30,7 +32,7 @@ def test_self_is_agent_owner_is_human(store):
 
 
 def test_second_owner_rejected_by_schema(store):
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.IntegrityError):
         store.conn.execute(
             "INSERT INTO nametags (uuid, kind, to_self, created_at)"
             " VALUES ('x', 'human', 'owner', 'now')"
@@ -38,7 +40,7 @@ def test_second_owner_rejected_by_schema(store):
 
 
 def test_second_self_rejected_by_schema(store):
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.IntegrityError):
         store.conn.execute(
             "INSERT INTO nametags (uuid, kind, to_self, created_at)"
             " VALUES ('x', 'agent', 'self', 'now')"
@@ -103,13 +105,13 @@ def test_observe_first_seen_stable_last_seen_bumps(store):
 
 
 def test_observe_context_becomes_first_note(store):
-    store.observe("telegram", "12345", context="council room, answered a question")
+    store.observe("telegram", "12345", context="community chat, answered a question")
     out = store.observe("telegram", "12345")
     notes = store.conn.execute(
         "SELECT text FROM notes WHERE nametag = ?", (out["uuid"],)
     ).fetchall()
     assert len(notes) == 1
-    assert "council room" in notes[0]["text"]
+    assert "community chat" in notes[0]["text"]
 
 
 def test_observe_rejects_bad_kind(store):
@@ -133,7 +135,7 @@ def test_resolve_hit_and_miss(store):
 
 
 def test_recall_full_tag(store):
-    e = store.introduce("telegram", "12345", "Ada", "human")
+    store.introduce("telegram", "12345", "Ada", "human")
     store.note("Ada", "prefers concise answers")
     store.link("Ada", "github", "ada-lovelace")
     tag = store.recall("Ada")
@@ -335,7 +337,7 @@ def test_relate_edge_roundtrip(store):
 def test_relate_repeat_thickens(store):
     store.introduce("telegram", "1", "Ada", "human")
     store.introduce("telegram", "2", "k9", "bot")
-    first = store.relate("Ada", "k9", "owns")
+    store.relate("Ada", "k9", "owns")
     second = store.relate("Ada", "k9", "owns")
     assert second["created"] is False
     count = store.conn.execute("SELECT COUNT(*) c FROM edges").fetchone()["c"]

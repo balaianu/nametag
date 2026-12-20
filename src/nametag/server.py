@@ -83,7 +83,9 @@ def lookup(text: str, limit: int = 10) -> list:
 
 
 @mcp.tool()
-def list_entities(kind: str | None = None, relation: str | None = None, limit: int = 50) -> list:
+def list_entities(
+    kind: str | None = None, relation: str | None = None, limit: int = 50
+) -> list:
     """Browse the collection, most recently seen first. Filter by kind
     (human, agent, bot, service, unknown) and/or relation
     (self, owner, kin, familiar, stranger). Use for orientation: who do I know,
@@ -97,7 +99,9 @@ def list_entities(kind: str | None = None, relation: str | None = None, limit: i
 
 
 @mcp.tool()
-def observe(platform: str, platform_id: str, kind: str | None = None, context: str | None = None) -> dict:
+def observe(
+    platform: str, platform_id: str, kind: str | None = None, context: str | None = None
+) -> dict:
     """Record that you noticed someone. First sighting creates a blank tag
     (unknown name, stranger relation); repeats only thicken the timestamps.
     Observation is always your own witnessing — for what others tell you, use
