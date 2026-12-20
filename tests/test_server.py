@@ -26,7 +26,7 @@ def test_verbs_roundtrip_through_server_functions(store):
     hit = server.resolve("telegram", "12345")
     assert hit["uuid"] == created["uuid"]
 
-    server.introduce("telegram", "12345", "Ada", "human")
+    server.introduce("Ada", "human", platform="telegram", platform_id="12345")
     assert server.recall("Ada")["name"] == "Ada"
 
     assert server.note("Ada", "test note")["entity"]

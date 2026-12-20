@@ -137,19 +137,22 @@ def name(entity: str, new_name: str) -> dict:
 
 @mcp.tool()
 def introduce(
-    platform: str,
-    platform_id: str,
     entity_name: str,
     kind: str,
+    platform: str | None = None,
+    platform_id: str | None = None,
     provenance: str = "asserted",
 ) -> dict:
     """Record an introduction: someone presented themselves, or your owner
     pointed someone out. Creates the entity with name and kind in one act. If
     you had already observed this account as a blank tag, the tag is upgraded
     in place — the 'oh, THAT's who that was' moment — never duplicated.
-    provenance: 'asserted' when the owner or the entity itself stated it,
-    'reported' when a third party told you, 'observed' is rare here. kind must
-    be one of: human, agent, bot, service, unknown."""
+    platform and platform_id may be omitted together when the report carries
+    no account token: a being known only by reputation still enters the
+    collection, and the account attaches later through link. provenance:
+    'asserted' when the owner or the entity itself stated it, 'reported' when
+    a third party told you, 'observed' is rare here. kind must be one of:
+    human, agent, bot, service, unknown."""
     return _call(get_store().introduce, platform, platform_id, entity_name, kind, provenance)
 
 

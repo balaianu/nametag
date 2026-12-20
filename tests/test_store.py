@@ -197,6 +197,44 @@ def test_list_includes_self_and_owner_unfiltered(store):
 # ---------------------------------------------------------------------------
 
 
+def test_introduce_accountless_reputation_entry(store):
+    e = store.introduce(None, None, "Liviu", "human", provenance="reported")
+    assert e["accountless"] is True
+    row = store.recall(e["uuid"])
+    assert row["name"] == "Liviu"
+    assert row["accounts"] == []
+
+
+def test_introduce_accountless_duplicate_name_refused(store):
+    store.introduce(None, None, "Liviu", "human", provenance="reported")
+    with pytest.raises(NametagError, match="already exists"):
+        store.introduce(None, None, "Liviu", "human", provenance="reported")
+
+
+def test_introduce_accountless_duplicate_even_when_named_entity_has_accounts(store):
+    store.introduce("telegram", "1", "Sam", "human")
+    with pytest.raises(NametagError, match="already exists"):
+        store.introduce(None, None, "Sam", "human", provenance="reported")
+
+
+def test_introduce_half_account_is_error(store):
+    with pytest.raises(NametagError, match="together"):
+        store.introduce("telegram", None, "Liviu", "human")
+    with pytest.raises(NametagError, match="together"):
+        store.introduce(None, "123", "Liviu", "human")
+
+
+def test_accountless_entity_accepts_account_later_via_link(store):
+    e = store.introduce(None, None, "Liviu", "human", provenance="reported")
+    store.link(e["uuid"], "telegram", "liviu_tg", provenance="asserted")
+    row = store.recall("Liviu")
+    assert len(row["accounts"]) == 1
+    assert row["accounts"][0]["platform_id"] == "liviu_tg"
+    # and resolve now finds the same entity — reputation reconciled with sighting
+    hit = store.resolve("telegram", "liviu_tg")
+    assert hit["uuid"] == e["uuid"]
+
+
 def test_introduce_creates_asserted_entity(store):
     out = store.introduce("telegram", "12345", "Ada", "human")
     assert out["name"] == "Ada"

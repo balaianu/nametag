@@ -439,8 +439,8 @@ class Store:
     @_locked
     def introduce(
         self,
-        platform: str,
-        platform_id: str,
+        platform: str | None,
+        platform_id: str | None,
         name: str,
         kind: str,
         provenance: str = "asserted",
@@ -448,14 +448,60 @@ class Store:
         """Assertion-shaped creation: the entity presented itself or the owner
         pointed. If the account is already known from observation, the blank tag
         is upgraded in place rather than duplicated — the 'oh, THAT's who that
-        was' moment."""
+        was' moment.
+
+        platform/platform_id may both be omitted: a report does not always
+        carry an account token, and a being known only by reputation still
+        enters the collection — hearsay is honest when labelled. The account
+        attaches later through link. Accountless duplicates can never be
+        told apart or merged, so an exact same-name entity existing already
+        is an error, not a second row."""
         if kind not in KINDS:
             raise NametagError(f"unknown kind '{kind}'; valid: {', '.join(KINDS)}")
         if provenance not in PROVENANCES:
             raise NametagError(
                 f"unknown provenance '{provenance}'; valid: {', '.join(PROVENANCES)}"
             )
+        if (platform is None) != (platform_id is None):
+            raise NametagError(
+                "platform and platform_id must be given together or not at all"
+            )
         now = _now()
+        if platform is None:
+            existing = self.conn.execute(
+                "SELECT uuid FROM nametags WHERE name = ?", (name,)
+            ).fetchone()
+            if existing:
+                raise NametagError(
+                    f"an entity named '{name}' already exists ({existing['uuid']}); "
+                    "accountless duplicates can never be told apart — use note, "
+                    "or link when an account token surfaces"
+                )
+            entity_uuid = _uuid()
+            self.conn.execute(
+                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
+                " VALUES (?, ?, NULL, ?, NULL, ?)",
+                (entity_uuid, kind, name, now),
+            )
+            self._event(
+                "introduced",
+                {
+                    "entity": entity_uuid,
+                    "name": name,
+                    "kind": kind,
+                    "upgraded": False,
+                    "accountless": True,
+                    "provenance": provenance,
+                },
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
+            ).fetchone()
+            out = self._compact(row)
+            out["upgraded"] = False
+            out["accountless"] = True
+            return out
         acc = self.conn.execute(
             "SELECT * FROM accounts WHERE platform = ? AND platform_id = ?",
             (platform, platform_id),
