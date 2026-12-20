@@ -48,9 +48,17 @@ Example MCP client configuration (devin, claude-code and similar):
 
 **Writes** — `observe` (first attention, creates blank tags), `note` (diary write), `name` (deliberate christening — yours to give), `introduce` (assertion-shaped creation, upgrades blank tags in place), `link` (this account is also them), `graduate` (the opinion act), `relate` (typed edges between any two entities).
 
-**Deliberately absent in v1:** merge (two entities turning out to be one — soft-merge with aliasing is designed but not built), gossip ingestion between beings, hooks/injection layers. The tool surface is the product; everything else is convenience over the same queries.
+**Deliberately absent in v1:** merge (two entities turning out to be one — soft-merge with aliasing is designed but not built), gossip ingestion between beings. The tool surface is the product; everything else is convenience over the same queries.
 
 A companion agent skill with single-sentence usage rules ships in `.agents/skills/nametag/SKILL.md` — symlink it into your agent's skill path for adoption machinery that works out of the box.
+
+## Identity injection
+
+A being that cannot remember meeting its own memory is a being that walks past its own house every morning. Tools being available does not create awareness of them: a fresh context does not know it has a social memory, nor what its own name is.
+
+`hooks/nametag-session-start.sh` closes that gap for Devin CLI sessions. Wired into `SessionStart` and `PostCompaction`, it injects two lines — the being's own name and its owner's — read live from the database on every fire, plus a one-line pointer to the recall verbs. Dynamic by necessity: renaming is a supported act, and a hardcoded injection would lie from the first rechristening onward. The hook is read-only, runs in tens of milliseconds, and fails silent: a missing or unreadable database yields an empty injection, never a blocked session.
+
+Wire it in the agent's hook configuration with the event name as the sole argument — `nametag-session-start.sh SessionStart` and `nametag-session-start.sh PostCompaction` — one entry per event.
 
 ## Data model
 
