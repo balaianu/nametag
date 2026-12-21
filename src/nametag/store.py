@@ -626,12 +626,38 @@ class Store:
             (platform, platform_id),
         ).fetchone()
         if acc:
-            # Recurrence thickens the timestamp only — it is evidence, not a
-            # new fact, so the journal stays silent.
+            # Recurrence thickens the timestamp: evidence, not a new fact.
+            # The exception is a kind supplied on repeat when the entity is
+            # still unknown — that is new information, not recurrence, and
+            # discarding it would be the one place in the write path where
+            # knowledge silently dies. Fill when unknown, never overwrite a
+            # known kind, and journal the fill because it is a semantic write
+            # — the silence rule covers thickening, not learning.
+            row = self.conn.execute(
+                "SELECT * FROM nametags WHERE uuid = ?", (acc["nametag"],)
+            ).fetchone()
+            kind_filled = (
+                kind if kind is not None and row["kind"] == "unknown" else None
+            )
             with self.conn:
                 self.conn.execute(
                     "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
                 )
+                if kind_filled is not None:
+                    self.conn.execute(
+                        "UPDATE nametags SET kind = ? WHERE uuid = ?",
+                        (kind_filled, acc["nametag"]),
+                    )
+                    self._event(
+                        "observed",
+                        {
+                            "entity": acc["nametag"],
+                            "platform": platform,
+                            "platform_id": platform_id,
+                            "recurrence": True,
+                            "kind_filled": kind_filled,
+                        },
+                    )
             row = self.conn.execute(
                 "SELECT * FROM nametags WHERE uuid = ?", (acc["nametag"],)
             ).fetchone()

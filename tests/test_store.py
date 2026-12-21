@@ -717,3 +717,28 @@ def test_accountful_same_name_with_existing_accounts_still_fresh_creates(store):
     assert second["upgraded"] is False
     rows = store.conn.execute("SELECT COUNT(*) c FROM nametags WHERE name = 'Dup'").fetchone()
     assert rows["c"] == 2
+
+
+def test_observe_repeat_fills_unknown_kind(store):
+    store.observe("telegram", "k9")
+    assert store.resolve("telegram", "k9")["kind"] == "unknown"
+    store.observe("telegram", "k9", kind="bot")
+    assert store.resolve("telegram", "k9")["kind"] == "bot"
+
+
+def test_observe_repeat_never_overwrites_known_kind(store):
+    store.observe("telegram", "k8", kind="bot")
+    store.observe("telegram", "k8", kind="human")
+    assert store.resolve("telegram", "k8")["kind"] == "bot"
+
+
+def test_observe_pure_recurrence_stays_silent_but_fill_is_journaled(store):
+    store.observe("telegram", "k7")
+    n_before = len(store.events())
+    store.observe("telegram", "k7")  # pure recurrence, no kind
+    assert len(store.events()) == n_before
+    store.observe("telegram", "k7", kind="bot")  # semantic write
+    evts = [e for e in store.events() if e["type"] == "observed"]
+    assert len(evts) == 2  # first sighting + the fill
+    assert evts[0]["payload"]["kind_filled"] == "bot"
+    assert evts[0]["payload"]["recurrence"] is True
