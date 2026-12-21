@@ -15,8 +15,11 @@
 # stdout: JSON with hookSpecificOutput.additionalContext, or {} when there is
 #         nothing to inject. Must never block a session: any failure exits 0.
 #
-# The database is opened read-only. The hook performs no writes, no bootstrap,
-# no migrations — orientation is a read, never an act.
+# The database is opened read-only: no writes, no bootstrap, no migrations —
+# orientation is a read, never an act. (WAL-mode databases create transient
+# -shm/-wal sidecars on open even for readers; those are sqlite's operational
+# artifacts, not data writes, and on a read-only directory the hook correctly
+# degrades to silence.)
 
 set -euo pipefail
 
@@ -34,16 +37,41 @@ from pathlib import Path
 
 event = sys.argv[1] if len(sys.argv) > 1 else "SessionStart"
 
-xdg = os.environ.get("XDG_DATA_HOME")
-base = Path(xdg) if xdg else Path.home() / ".local" / "share"
-db = base / "nametag" / "nametag.db"
+# The hook must read the same memory the tools act on: honor the same
+# override the server honors. Divergence here means injecting one collection's
+# identity into sessions running against another.
+override = os.environ.get("NAMETAG_DB")
+if override:
+    db = Path(override)
+else:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    db = base / "nametag" / "nametag.db"
 
 if not db.exists():
     print("{}")
     sys.exit(0)
 
+def safe_name(value):
+    """Defense in depth at the render boundary. Write-time validation strips
+    control characters from names, but databases written before that validation
+    existed — or written by anything else — may still carry them, and this
+    output lands inside an agent's instructions. Names render single-line,
+    printable-only, length-capped."""
+    import unicodedata
+    cleaned = "".join(
+        " " if ch in "\n\r\t" else ch
+        for ch in value
+        if not unicodedata.category(ch).startswith("C") or ch in "\n\r\t"
+    )
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:60]
+
+
 try:
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+    # URI-encode the path: '?' and '#' are meaningful in sqlite URIs.
+    from urllib.parse import quote
+    conn = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True, timeout=2)
     rows = conn.execute(
         "SELECT kind, to_self, name FROM nametags WHERE to_self IN ('self', 'owner')"
     ).fetchall()
@@ -64,7 +92,8 @@ if not self_row and not owner_row:
 # the tag exists — is cheapest to solve at birth, while the collection is
 # small enough to hold in one line. Kin and familiar lead; strangers are
 # the default state and carry no annotation. Unnamed blank tags are counted,
-# not listed. Beyond eight named entries the line degrades to a count.
+# not listed. The first eight named entries render inline; overflow beyond
+# them degrades to a count.
 try:
     census_rows = conn.execute(
         "SELECT kind, to_self, name FROM nametags"
@@ -79,12 +108,12 @@ lines = ["## Identity (nametag — your persistent social memory)", ""]
 
 if self_row:
     if self_row["name"]:
-        lines.append(f"You are {self_row['name']} (self, {self_row['kind']}).")
+        lines.append(f"You are {safe_name(self_row['name'])} (self, {self_row['kind']}).")
     else:
         lines.append(f"You are the unnamed self ({self_row['kind']}) — consider christening yourself with the name verb.")
 if owner_row:
     if owner_row["name"]:
-        lines.append(f"Your owner is {owner_row['name']} ({owner_row['kind']}).")
+        lines.append(f"Your owner is {safe_name(owner_row['name'])} ({owner_row['kind']}).")
     else:
         lines.append(f"Your owner is unnamed ({owner_row['kind']}) — consider christening them with the name verb.")
 
@@ -105,6 +134,7 @@ named.sort(key=_sort_key)
 
 census_bits = []
 for rel, ent_name, kind in named[:8]:
+    ent_name = safe_name(ent_name)
     if rel in ("kin", "familiar"):
         census_bits.append(f"{ent_name} ({rel})")
     else:
