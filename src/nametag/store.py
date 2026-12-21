@@ -33,7 +33,7 @@ RELATION_TYPES = {
     "owner": "self",
     "kin": "both",
     "familiar": "self",
-    "friend": "both",
+    "friend": "edge",
     "owns": "edge",
     "serves": "edge",
     "peer": "edge",
@@ -41,6 +41,92 @@ RELATION_TYPES = {
 }
 
 GRADUATABLE = ("kin", "familiar", "stranger")  # self/owner are never graduation targets
+
+# Symmetric edge types are canonicalized at write time (subject/object ordered
+# by uuid) so one symmetric fact is exactly one row. Directional types
+# (owns, serves) keep their direction.
+SYMMETRIC_EDGE_TYPES = {"kin", "friend", "peer", "co_present"}
+
+# Epistemic strength ordering. Provenance only ever strengthens: direct
+# witnessing outranks assertion, assertion outranks hearsay, and no verb may
+# silently downgrade what a claim is worth.
+PROVENANCE_STRENGTH = {"reported": 1, "asserted": 2, "observed": 3}
+
+# Write-boundary validation. Names and ids are interpolated into future agent
+# contexts by the injection hook, so control characters are stripped here at
+# the chokepoint — defense at the source, not at every consumer. Length caps
+# are generous but real: a name is not an essay, a note is not a novel, and
+# unbounded content is a context-bomb vector as much as a storage concern.
+MAX_NAME_LEN = 200
+MAX_ID_LEN = 200
+MAX_NOTE_LEN = 4000
+MAX_RESULT_LIMIT = 1000
+
+RESERVED_REFS = ("self", "owner")
+
+
+def _strip_controls(value: str) -> str:
+    """Remove control characters (including newlines and NULs) and collapse
+    whitespace. What remains is safe to interpolate into a single line of
+    structured context."""
+    import unicodedata
+
+    out = []
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat.startswith("C"):
+            out.append(" " if ch in "\n\r\t" else "")
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _validated_name(value: str) -> str:
+    """A display name must be single-line, non-empty, within the cap, and never
+    one of the reserved reference literals — an entity named 'self' would be
+    permanently shadowed by the bootstrap singleton it collides with."""
+    cleaned = _strip_controls(value)
+    if not cleaned:
+        raise NametagError("a name cannot be empty or nothing but noise")
+    if len(cleaned) > MAX_NAME_LEN:
+        raise NametagError(f"name exceeds the {MAX_NAME_LEN}-character cap")
+    if cleaned.lower() in RESERVED_REFS:
+        raise NametagError(
+            f"'{cleaned}' is a reserved reference literal; an entity so named"
+            " would be unreachable by name forever"
+        )
+    return cleaned
+
+
+def _validated_id(value: str, what: str) -> str:
+    cleaned = _strip_controls(value)
+    if not cleaned:
+        raise NametagError(f"{what} cannot be empty")
+    if len(cleaned) > MAX_ID_LEN:
+        raise NametagError(f"{what} exceeds the {MAX_ID_LEN}-character cap")
+    return cleaned
+
+
+def _validated_note_text(value: str) -> str:
+    if not value or not value.strip():
+        raise NametagError("a note cannot be empty")
+    if len(value) > MAX_NOTE_LEN:
+        raise NametagError(
+            f"note exceeds the {MAX_NOTE_LEN}-character cap — notes are short"
+            " or they are noise; write several instead"
+        )
+    return value
+
+
+def _validated_limit(limit: int) -> int:
+    if limit < 1:
+        raise NametagError("limit must be at least 1")
+    return min(limit, MAX_RESULT_LIMIT)
+
+
+def _escape_like(text: str) -> str:
+    """Escape LIKE wildcards so user text is a literal fragment, not a pattern."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nametags (
@@ -60,6 +146,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     platform TEXT NOT NULL,
     platform_id TEXT NOT NULL,
     provenance TEXT NOT NULL CHECK (provenance IN ('asserted', 'observed', 'reported')),
+    reporter TEXT REFERENCES nametags(uuid),
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     UNIQUE (platform, platform_id)
@@ -140,8 +227,20 @@ def _locked(fn):
 
 class Store:
     def __init__(self, db_path: str | Path):
+        import os
+
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # The collection is a social memory — notes about real people,
+        # relationship stances, hearsay. It is private material by nature, so
+        # the permissions are part of the schema, enforced at every open:
+        # owner-only directory, owner-only file. WAL sidecars derive their
+        # permissions from the main file. The directory is only tightened when
+        # it is ours to govern — the dedicated 'nametag' directory; a custom
+        # NAMETAG_DB living in shared space (say /tmp) must not have its
+        # parent's permissions rewritten.
+        if self.db_path.parent.name == "nametag":
+            os.chmod(self.db_path.parent, 0o700)
         # check_same_thread=False because MCP servers run tool calls on worker
         # threads; the lock below serializes all access, which is correct for a
         # single-process store and cheap at this scale.
@@ -150,10 +249,28 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
-        self.conn.executescript(SCHEMA)
-        self._seed_vocabulary()
-        self._bootstrap()
-        self.conn.commit()
+        with self.conn:
+            self.conn.executescript(SCHEMA)
+            self._migrate()
+            self._seed_vocabulary()
+            self._bootstrap()
+        if self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
+
+    def _migrate(self):
+        """Schema evolution for existing collections. CREATE TABLE IF NOT
+        EXISTS never alters what is already there, so columns added after a
+        database was born arrive through explicit migration. v1 additions:
+        accounts.reporter — hearsay must name its source for accounts exactly
+        as it always has for edges."""
+        cols = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "reporter" not in cols:
+            self.conn.execute(
+                "ALTER TABLE accounts ADD COLUMN reporter TEXT REFERENCES nametags(uuid)"
+            )
 
     def close(self):
         self.conn.close()
@@ -300,10 +417,16 @@ class Store:
             other = self.conn.execute(
                 "SELECT uuid, name, kind FROM nametags WHERE uuid = ?", (other_uuid,)
             ).fetchone()
+            if e["type"] in SYMMETRIC_EDGE_TYPES:
+                direction = "mutual"
+            elif e["subject"] == row["uuid"]:
+                direction = "outgoing"
+            else:
+                direction = "incoming"
             edges.append(
                 {
                     "type": e["type"],
-                    "direction": "outgoing" if e["subject"] == row["uuid"] else "incoming",
+                    "direction": direction,
                     "other": {"uuid": other["uuid"], "name": other["name"], "kind": other["kind"]},
                     "provenance": e["provenance"],
                     "first_seen": e["first_seen"],
@@ -321,12 +444,19 @@ class Store:
         the substance rather than the name — 'the maintainer in Argentina',
         not 'Martin'. Entries matched only through notes carry a note_excerpt
         so the caller can judge the hit without a second round-trip."""
-        like = f"%{text}%"
+        if not text:
+            raise NametagError("lookup text cannot be empty")
+        limit = _validated_limit(limit)
+        # The text is a literal fragment, not a pattern — unescaped wildcards
+        # would make lookup('%') match everything and call it a search.
+        like = f"%{_escape_like(text)}%"
         rows = self.conn.execute(
             "SELECT DISTINCT n.* FROM nametags n"
             " LEFT JOIN accounts a ON a.nametag = n.uuid"
-            " WHERE (n.name IS NOT NULL AND n.name LIKE ?) OR a.platform_id LIKE ?"
-            " OR EXISTS (SELECT 1 FROM notes nt WHERE nt.nametag = n.uuid AND nt.text LIKE ?)"
+            " WHERE (n.name IS NOT NULL AND n.name LIKE ? ESCAPE '\\')"
+            " OR a.platform_id LIKE ? ESCAPE '\\'"
+            " OR EXISTS (SELECT 1 FROM notes nt WHERE nt.nametag = n.uuid"
+            " AND nt.text LIKE ? ESCAPE '\\')"
             " ORDER BY n.created_at LIMIT ?",
             (like, like, like, limit),
         ).fetchall()
@@ -337,18 +467,29 @@ class Store:
             direct = r["name"] is not None and lowered in r["name"].lower()
             if not direct:
                 direct = self.conn.execute(
-                    "SELECT 1 FROM accounts WHERE nametag = ? AND platform_id LIKE ? LIMIT 1",
+                    "SELECT 1 FROM accounts WHERE nametag = ?"
+                    " AND platform_id LIKE ? ESCAPE '\\' LIMIT 1",
                     (r["uuid"], like),
                 ).fetchone() is not None
             if not direct:
                 hit = self.conn.execute(
-                    "SELECT text FROM notes WHERE nametag = ? AND text LIKE ?"
+                    "SELECT text FROM notes WHERE nametag = ? AND text LIKE ? ESCAPE '\\'"
                     " ORDER BY created_at LIMIT 1",
                     (r["uuid"], like),
                 ).fetchone()
                 if hit:
+                    # The excerpt exists so the hit can be judged without a
+                    # second round-trip — which means it must contain the
+                    # match, not merely the note's opening words.
                     excerpt = hit["text"]
-                    if len(excerpt) > 140:
+                    pos = excerpt.lower().find(lowered)
+                    if len(excerpt) > 140 and pos >= 0:
+                        start = max(0, pos - 60)
+                        end = min(len(excerpt), pos + 80)
+                        head = "…" if start else ""
+                        tail = "…" if end < len(hit["text"]) else ""
+                        excerpt = head + excerpt[start:end].strip() + tail
+                    elif len(excerpt) > 140:
                         excerpt = excerpt[:140].rstrip() + "…"
                     entry["note_excerpt"] = excerpt
             out.append(entry)
@@ -378,12 +519,13 @@ class Store:
                 raise NametagError(
                     f"unknown relation '{relation}'; valid: self, owner, kin, familiar, stranger"
                 )
+        limit = _validated_limit(limit)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.conn.execute(
             f"SELECT n.*, MAX(a.last_seen) AS seen_last FROM nametags n"
             f" LEFT JOIN accounts a ON a.nametag = n.uuid"
             f" {where} GROUP BY n.uuid"
-            f" ORDER BY seen_last DESC NULLS LAST, n.created_at DESC LIMIT ?",
+            f" ORDER BY seen_last DESC NULLS LAST, n.created_at DESC, n.rowid DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         return [self._compact(r) for r in rows]
@@ -406,12 +548,23 @@ class Store:
         """
         clauses, params = [], []
         if since is not None:
+            # Stored timestamps are always UTC, so a lexicographic comparison
+            # only means chronological truth if the input is normalized to UTC
+            # first — valid ISO offsets otherwise compare wrong.
+            try:
+                parsed = datetime.fromisoformat(since.replace("Z", "+00:00"))
+            except ValueError:
+                raise NametagError(f"since must be an ISO timestamp, got '{since}'") from None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            since_utc = parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
             clauses.append("created_at > ?")
-            params.append(since)
+            params.append(since_utc)
         if type_ is not None:
             clauses.append("type = ?")
             params.append(type_)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        limit = _validated_limit(limit)
         rows = self.conn.execute(
             f"SELECT type, payload, created_at FROM events{where}"
             " ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -426,6 +579,16 @@ class Store:
             for r in rows
         ]
 
+    def _reporter_for(self, provenance: str, reporter_ref: str | None) -> str | None:
+        """Hearsay must name its source. The same rule the edges table was
+        born with applies to accounts: reported provenance without a reporter
+        is a claim with its chain of custody cut."""
+        if reporter_ref is not None:
+            return self._find(reporter_ref)["uuid"]
+        if provenance == "reported":
+            raise NametagError("provenance=reported requires a reporter")
+        return None
+
     @_locked
     def observe(
         self,
@@ -438,16 +601,20 @@ class Store:
         repeat. Always provenance=observed: the being witnessed this itself."""
         if kind is not None and kind not in KINDS:
             raise NametagError(f"unknown kind '{kind}'; valid: {', '.join(KINDS)}")
+        platform = _validated_id(platform, "platform")
+        platform_id = _validated_id(platform_id, "platform_id")
         now = _now()
         acc = self.conn.execute(
             "SELECT * FROM accounts WHERE platform = ? AND platform_id = ?",
             (platform, platform_id),
         ).fetchone()
         if acc:
-            self.conn.execute(
-                "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
-            )
-            self.conn.commit()
+            # Recurrence thickens the timestamp only — it is evidence, not a
+            # new fact, so the journal stays silent.
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
+                )
             row = self.conn.execute(
                 "SELECT * FROM nametags WHERE uuid = ?", (acc["nametag"],)
             ).fetchone()
@@ -455,22 +622,26 @@ class Store:
             out["created"] = False
             return out
         entity_uuid = _uuid()
-        self.conn.execute(
-            "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-            " VALUES (?, ?, NULL, NULL, NULL, ?)",
-            (entity_uuid, kind or "unknown", now),
-        )
-        self.conn.execute(
-            "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
-            " first_seen, last_seen) VALUES (?, ?, ?, ?, 'observed', ?, ?)",
-            (_uuid(), entity_uuid, platform, platform_id, now, now),
-        )
-        if context:
+        with self.conn:
             self.conn.execute(
-                "INSERT INTO notes (uuid, nametag, text, created_at) VALUES (?, ?, ?, ?)",
-                (_uuid(), entity_uuid, f"first noticed: {context}", now),
+                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
+                " VALUES (?, ?, NULL, NULL, NULL, ?)",
+                (entity_uuid, kind or "unknown", now),
             )
-        self.conn.commit()
+            self.conn.execute(
+                "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
+                " first_seen, last_seen) VALUES (?, ?, ?, ?, 'observed', ?, ?)",
+                (_uuid(), entity_uuid, platform, platform_id, now, now),
+            )
+            if context:
+                self.conn.execute(
+                    "INSERT INTO notes (uuid, nametag, text, created_at) VALUES (?, ?, ?, ?)",
+                    (_uuid(), entity_uuid, f"first noticed: {_validated_note_text(context)}", now),
+                )
+            self._event(
+                "observed",
+                {"entity": entity_uuid, "platform": platform, "platform_id": platform_id},
+            )
         row = self.conn.execute(
             "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
         ).fetchone()
@@ -482,12 +653,16 @@ class Store:
     def note(self, ref: str, text: str) -> dict:
         """Diary write. Notes accumulate; they are never overwritten."""
         row = self._find(ref)
+        text = _validated_note_text(text)
         note_uuid, now = _uuid(), _now()
-        self.conn.execute(
-            "INSERT INTO notes (uuid, nametag, text, created_at) VALUES (?, ?, ?, ?)",
-            (note_uuid, row["uuid"], text, now),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO notes (uuid, nametag, text, created_at) VALUES (?, ?, ?, ?)",
+                (note_uuid, row["uuid"], text, now),
+            )
+            self._event(
+                "noted", {"entity": row["uuid"], "note": note_uuid}
+            )
         return {"uuid": note_uuid, "entity": row["uuid"], "created_at": now}
 
     @_locked
@@ -495,16 +670,17 @@ class Store:
         """Christening. A display name is the being's to give and to change;
         the event log keeps the lineage."""
         row = self._find(ref)
+        new_name = _validated_name(new_name)
         previous = row["name"]
         if previous == new_name:
             return {"entity": row["uuid"], "name": new_name, "changed": False}
-        self.conn.execute(
-            "UPDATE nametags SET name = ? WHERE uuid = ?", (new_name, row["uuid"])
-        )
-        self._event(
-            "named", {"entity": row["uuid"], "name": new_name, "previous": previous}
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE nametags SET name = ? WHERE uuid = ?", (new_name, row["uuid"])
+            )
+            self._event(
+                "named", {"entity": row["uuid"], "name": new_name, "previous": previous}
+            )
         return {"entity": row["uuid"], "name": new_name, "changed": True, "previous": previous}
 
     @_locked
@@ -515,6 +691,7 @@ class Store:
         name: str,
         kind: str,
         provenance: str = "asserted",
+        reporter_ref: str | None = None,
     ) -> dict:
         """Assertion-shaped creation: the entity presented itself or the owner
         pointed. If the account is already known from observation, the blank tag
@@ -537,10 +714,22 @@ class Store:
             raise NametagError(
                 "platform and platform_id must be given together or not at all"
             )
+        name = _validated_name(name)
+        reporter_uuid = self._reporter_for(provenance, reporter_ref)
         now = _now()
+        if platform is not None:
+            platform = _validated_id(platform, "platform")
+            platform_id = _validated_id(platform_id, "platform_id")
         if platform is None:
+            # The guard must match resolution semantics exactly: resolution is
+            # case-insensitive, so a case-variant duplicate would bypass a
+            # case-exact guard only to collide later in _find. (Both are
+            # ASCII-folded by SQLite's lower() — full Unicode casefolding is
+            # a documented platform limitation, not a solved problem.)
             existing = self.conn.execute(
-                "SELECT uuid FROM nametags WHERE name = ?", (name,)
+                "SELECT uuid FROM nametags WHERE name IS NOT NULL"
+                " AND lower(name) = lower(?)",
+                (name,),
             ).fetchone()
             if existing:
                 raise NametagError(
@@ -549,23 +738,24 @@ class Store:
                     "or link when an account token surfaces"
                 )
             entity_uuid = _uuid()
-            self.conn.execute(
-                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-                " VALUES (?, ?, NULL, ?, NULL, ?)",
-                (entity_uuid, kind, name, now),
-            )
-            self._event(
-                "introduced",
-                {
-                    "entity": entity_uuid,
-                    "name": name,
-                    "kind": kind,
-                    "upgraded": False,
-                    "accountless": True,
-                    "provenance": provenance,
-                },
-            )
-            self.conn.commit()
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
+                    " VALUES (?, ?, NULL, ?, NULL, ?)",
+                    (entity_uuid, kind, name, now),
+                )
+                self._event(
+                    "introduced",
+                    {
+                        "entity": entity_uuid,
+                        "name": name,
+                        "kind": kind,
+                        "upgraded": False,
+                        "accountless": True,
+                        "provenance": provenance,
+                        "reporter": reporter_uuid,
+                    },
+                )
             row = self.conn.execute(
                 "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
             ).fetchone()
@@ -585,19 +775,43 @@ class Store:
             # Upgrade what the introduction teaches; never silently erase.
             new_name = row["name"] or name
             new_kind = row["kind"] if row["kind"] != "unknown" else kind
-            self.conn.execute(
-                "UPDATE nametags SET name = ?, kind = ? WHERE uuid = ?",
-                (new_name, new_kind, entity_uuid),
+            # Provenance only strengthens: a re-introduction may raise hearsay
+            # to assertion or assertion to witnessing, never the reverse.
+            old_prov = acc["provenance"]
+            new_prov = (
+                provenance
+                if PROVENANCE_STRENGTH[provenance] > PROVENANCE_STRENGTH[old_prov]
+                else old_prov
             )
-            self.conn.execute(
-                "UPDATE accounts SET last_seen = ?, provenance = ? WHERE uuid = ?",
-                (now, provenance, acc["uuid"]),
-            )
-            self._event(
-                "introduced",
-                {"entity": entity_uuid, "name": name, "kind": kind, "upgraded": True},
-            )
-            self.conn.commit()
+            new_reporter = reporter_uuid if new_prov != old_prov else acc["reporter"]
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE nametags SET name = ?, kind = ? WHERE uuid = ?",
+                    (new_name, new_kind, entity_uuid),
+                )
+                self.conn.execute(
+                    "UPDATE accounts SET last_seen = ?, provenance = ?, reporter = ?"
+                    " WHERE uuid = ?",
+                    (now, new_prov, new_reporter, acc["uuid"]),
+                )
+                # The journal records what storage kept, not what the input
+                # claimed — an event that reports rejected values is not an
+                # audit trail, it is a fabrication. Rejected inputs are kept
+                # alongside as evidence of what was claimed.
+                payload = {
+                    "entity": entity_uuid,
+                    "name": new_name,
+                    "kind": new_kind,
+                    "upgraded": True,
+                    "provenance": new_prov,
+                }
+                if new_prov != old_prov:
+                    payload["provenance_strengthened_from"] = old_prov
+                if name != new_name:
+                    payload["input_name"] = name
+                if kind != new_kind:
+                    payload["input_kind"] = kind
+                self._event("introduced", payload)
             row = self.conn.execute(
                 "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
             ).fetchone()
@@ -605,21 +819,28 @@ class Store:
             out["upgraded"] = True
             return out
         entity_uuid = _uuid()
-        self.conn.execute(
-            "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-            " VALUES (?, ?, NULL, ?, NULL, ?)",
-            (entity_uuid, kind, name, now),
-        )
-        self.conn.execute(
-            "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
-            " first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_uuid(), entity_uuid, platform, platform_id, provenance, now, now),
-        )
-        self._event(
-            "introduced",
-            {"entity": entity_uuid, "name": name, "kind": kind, "upgraded": False},
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
+                " VALUES (?, ?, NULL, ?, NULL, ?)",
+                (entity_uuid, kind, name, now),
+            )
+            self.conn.execute(
+                "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
+                " reporter, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (_uuid(), entity_uuid, platform, platform_id, provenance, reporter_uuid, now, now),
+            )
+            self._event(
+                "introduced",
+                {
+                    "entity": entity_uuid,
+                    "name": name,
+                    "kind": kind,
+                    "upgraded": False,
+                    "provenance": provenance,
+                    "reporter": reporter_uuid,
+                },
+            )
         row = self.conn.execute(
             "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
         ).fetchone()
@@ -634,6 +855,7 @@ class Store:
         platform: str,
         platform_id: str,
         provenance: str = "observed",
+        reporter_ref: str | None = None,
     ) -> dict:
         """This account is also them. A conflicting existing link is the merge
         problem, which is deliberately out of scope: it is reported, never
@@ -642,7 +864,10 @@ class Store:
             raise NametagError(
                 f"unknown provenance '{provenance}'; valid: {', '.join(PROVENANCES)}"
             )
+        platform = _validated_id(platform, "platform")
+        platform_id = _validated_id(platform_id, "platform_id")
         row = self._find(ref)
+        reporter_uuid = self._reporter_for(provenance, reporter_ref)
         acc = self.conn.execute(
             "SELECT * FROM accounts WHERE platform = ? AND platform_id = ?",
             (platform, platform_id),
@@ -650,22 +875,34 @@ class Store:
         now = _now()
         if acc:
             if acc["nametag"] == row["uuid"]:
-                self.conn.execute(
-                    "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
-                )
-                self.conn.commit()
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
+                    )
                 return {"entity": row["uuid"], "linked": False, "already_known": True}
             raise NametagError(
                 f"conflict: {platform}/{platform_id} is already linked to a different"
                 f" entity ({acc['nametag']}). If both are the same being, that is a"
                 " merge — deliberately not supported yet. Investigate before acting."
             )
-        self.conn.execute(
-            "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
-            " first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_uuid(), row["uuid"], platform, platform_id, provenance, now, now),
-        )
-        self.conn.commit()
+        account_uuid = _uuid()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
+                " reporter, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (account_uuid, row["uuid"], platform, platform_id, provenance,
+                 reporter_uuid, now, now),
+            )
+            self._event(
+                "linked",
+                {
+                    "entity": row["uuid"],
+                    "platform": platform,
+                    "platform_id": platform_id,
+                    "provenance": provenance,
+                    "reporter": reporter_uuid,
+                },
+            )
         return {"entity": row["uuid"], "linked": True}
 
     @_locked
@@ -687,14 +924,14 @@ class Store:
         target = None if relation == "stranger" else relation
         if previous == relation:
             return {"entity": row["uuid"], "relation": relation, "changed": False}
-        self.conn.execute(
-            "UPDATE nametags SET to_self = ? WHERE uuid = ?", (target, row["uuid"])
-        )
-        self._event(
-            "relation_changed",
-            {"entity": row["uuid"], "from": previous, "to": relation},
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE nametags SET to_self = ? WHERE uuid = ?", (target, row["uuid"])
+            )
+            self._event(
+                "relation_changed",
+                {"entity": row["uuid"], "from": previous, "to": relation},
+            )
         return {
             "entity": row["uuid"],
             "relation": relation,
@@ -736,21 +973,38 @@ class Store:
         elif provenance == "reported":
             raise NametagError("provenance=reported requires a reporter")
         now = _now()
+        # Symmetric facts have no direction: kin, friend, peer, co_present are
+        # canonicalized so one fact is exactly one row regardless of the order
+        # the being happened to write the endpoints in. Directional types
+        # (owns, serves) keep their direction — the direction IS the fact.
+        su, ou = subject["uuid"], obj["uuid"]
+        if type_ in SYMMETRIC_EDGE_TYPES and su > ou:
+            su, ou = ou, su
         edge = self.conn.execute(
             "SELECT * FROM edges WHERE subject = ? AND object = ? AND type = ?",
-            (subject["uuid"], obj["uuid"], type_),
+            (su, ou, type_),
         ).fetchone()
         if edge:
-            self.conn.execute(
-                "UPDATE edges SET last_seen = ? WHERE uuid = ?", (now, edge["uuid"])
-            )
-            self.conn.commit()
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE edges SET last_seen = ? WHERE uuid = ?", (now, edge["uuid"])
+                )
             return {"edge": edge["uuid"], "created": False}
         edge_uuid = _uuid()
-        self.conn.execute(
-            "INSERT INTO edges (uuid, subject, object, type, provenance, reporter,"
-            " first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (edge_uuid, subject["uuid"], obj["uuid"], type_, provenance, reporter_uuid, now, now),
-        )
-        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO edges (uuid, subject, object, type, provenance, reporter,"
+                " first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (edge_uuid, su, ou, type_, provenance, reporter_uuid, now, now),
+            )
+            self._event(
+                "related",
+                {
+                    "subject": su,
+                    "object": ou,
+                    "type": type_,
+                    "provenance": provenance,
+                    "reporter": reporter_uuid,
+                },
+            )
         return {"edge": edge_uuid, "created": True}
