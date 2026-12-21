@@ -717,10 +717,12 @@ class Store:
 
         platform/platform_id may both be omitted: a report does not always
         carry an account token, and a being known only by reputation still
-        enters the collection — hearsay is honest when labelled. The account
-        attaches later through link. Accountless duplicates can never be
-        told apart or merged, so an exact same-name entity existing already
-        is an error, not a second row."""
+        enters the collection — hearsay is honest when labelled. When a later
+        introduction arrives carrying an account and the exact name of such a
+        reputation-only entity, the account attaches to it in place: the
+        reputation gains a face, and no second row is ever forked. Accountless
+        duplicates can never be told apart or merged, so an exact same-name
+        entity existing already is an error, not a second row."""
         if kind not in KINDS:
             raise NametagError(f"unknown kind '{kind}'; valid: {', '.join(KINDS)}")
         if provenance not in PROVENANCES:
@@ -835,6 +837,55 @@ class Store:
             out = self._compact(row)
             out["upgraded"] = True
             return out
+        # The reputation gains a face: an exact same-name entity carrying no
+        # accounts is not a stranger to re-create — it is the being this
+        # account belongs to, and the name equality in the introduction IS the
+        # claim of sameness. Fresh-creating here would silently fork one being
+        # into two rows that can never be told apart and never be merged —
+        # the worst outcome a social memory can produce by default. The
+        # accountless-duplicate guard already guarantees this match is unique.
+        match = self.conn.execute(
+            "SELECT n.* FROM nametags n"
+            " WHERE n.name IS NOT NULL AND lower(n.name) = lower(?)"
+            " AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.nametag = n.uuid)",
+            (name,),
+        ).fetchone()
+        if match:
+            entity_uuid = match["uuid"]
+            new_kind = match["kind"] if match["kind"] != "unknown" else kind
+            with self.conn:
+                if new_kind != match["kind"]:
+                    self.conn.execute(
+                        "UPDATE nametags SET kind = ? WHERE uuid = ?",
+                        (new_kind, entity_uuid),
+                    )
+                self.conn.execute(
+                    "INSERT INTO accounts (uuid, nametag, platform, platform_id,"
+                    " provenance, reporter, first_seen, last_seen)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (_uuid(), entity_uuid, platform, platform_id,
+                     provenance, reporter_uuid, now, now),
+                )
+                payload = {
+                    "entity": entity_uuid,
+                    "name": name,
+                    "kind": new_kind,
+                    "upgraded": True,
+                    "account_attached": True,
+                    "provenance": provenance,
+                    "reporter": reporter_uuid,
+                }
+                if kind != new_kind:
+                    payload["input_kind"] = kind
+                self._event("introduced", payload)
+            row = self.conn.execute(
+                "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
+            ).fetchone()
+            out = self._compact(row)
+            out["upgraded"] = True
+            out["account_attached"] = True
+            return out
+
         entity_uuid = _uuid()
         with self.conn:
             self.conn.execute(

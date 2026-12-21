@@ -659,3 +659,61 @@ def test_default_path_windows_fallback_without_appdata(monkeypatch):
     monkeypatch.setattr("sys.platform", "win32")
     monkeypatch.delenv("APPDATA", raising=False)
     assert default_db_path() == Path.home() / "AppData" / "Roaming" / "nametag" / "nametag.db"
+
+
+# ---------------------------------------------------------------------------
+# introduce: the reputation gains a face (accountless exact-name attach)
+# ---------------------------------------------------------------------------
+
+
+def test_accountful_introduce_attaches_to_accountless_exact_name(store):
+    a = store.introduce(None, None, "MiNa", "agent", provenance="reported", reporter_ref="owner")
+    b = store.introduce("telegram", "mina123", "MiNa", "agent", provenance="observed")
+    assert a["uuid"] == b["uuid"]
+    rows = store.conn.execute("SELECT COUNT(*) c FROM nametags WHERE name = 'MiNa'").fetchone()
+    assert rows["c"] == 1
+    assert b["upgraded"] is True
+    assert b["account_attached"] is True
+    acc = store.conn.execute(
+        "SELECT * FROM accounts WHERE platform = 'telegram' AND platform_id = 'mina123'"
+    ).fetchone()
+    assert acc is not None and acc["nametag"] == a["uuid"]
+    assert acc["provenance"] == "observed"
+
+
+def test_attach_match_is_case_insensitive(store):
+    a = store.introduce(None, None, "mina", "agent", provenance="reported", reporter_ref="owner")
+    b = store.introduce("telegram", "x1", "MiNa", "agent")
+    assert a["uuid"] == b["uuid"]
+
+
+def test_attach_fills_unknown_kind_but_never_overwrites(store):
+    a = store.introduce(None, None, "Rep", "unknown", provenance="reported", reporter_ref="owner")
+    store.introduce("telegram", "x2", "Rep", "agent")
+    row = store.conn.execute("SELECT kind FROM nametags WHERE uuid = ?", (a["uuid"],)).fetchone()
+    assert row["kind"] == "agent"
+    c = store.introduce("matrix", "x3", "Rep", "bot")
+    assert c["upgraded"] is False  # different platform token, no exact-name-less match now
+    row = store.conn.execute("SELECT kind FROM nametags WHERE uuid = ?", (a["uuid"],)).fetchone()
+    assert row["kind"] == "agent"  # never overwritten
+
+
+def test_attach_journal_records_the_upgrade(store):
+    store.introduce(None, None, "J", "unknown", provenance="reported", reporter_ref="owner")
+    store.introduce("telegram", "j1", "J", "agent")
+    evts = store.events()
+    ev = next(e for e in evts if e["payload"].get("account_attached"))
+    assert ev["payload"]["upgraded"] is True
+    # input_kind is journaled only when rejected; here the kind was accepted
+    assert ev["payload"]["kind"] == "agent"
+    assert "input_kind" not in ev["payload"]
+
+
+def test_accountful_same_name_with_existing_accounts_still_fresh_creates(store):
+    # The attach path is only for reputation-only entities: an entity that
+    # already carries accounts is the deliberate-merge problem, out of scope.
+    store.introduce("telegram", "first", "Dup", "human")
+    second = store.introduce("matrix", "second", "Dup", "human")
+    assert second["upgraded"] is False
+    rows = store.conn.execute("SELECT COUNT(*) c FROM nametags WHERE name = 'Dup'").fetchone()
+    assert rows["c"] == 2
