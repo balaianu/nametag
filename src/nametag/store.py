@@ -190,11 +190,25 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 def default_db_path() -> Path:
-    """Conventional XDG location for the collection database."""
-    import os
+    """Platform-conventional location for the collection database.
 
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    Linux and other unix-likes honor XDG_DATA_HOME (default ~/.local/share),
+    macOS uses ~/Library/Application Support, Windows uses %APPDATA% (roaming:
+    the collection is user-state that belongs with the user, not machine-local
+    state) with the standard profile-relative fallback when the variable is
+    absent. The NAMETAG_DB override is resolved by callers, not here — this
+    function answers only where the default lives."""
+    import os
+    import sys
+
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".local" / "share"
     return base / "nametag" / "nametag.db"
 
 
@@ -238,8 +252,11 @@ class Store:
         # permissions from the main file. The directory is only tightened when
         # it is ours to govern — the dedicated 'nametag' directory; a custom
         # NAMETAG_DB living in shared space (say /tmp) must not have its
-        # parent's permissions rewritten.
-        if self.db_path.parent.name == "nametag":
+        # parent's permissions rewritten. POSIX-only hardening: on Windows the
+        # profile tree is already owner-scoped through NTFS ACLs, and os.chmod
+        # there only toggles the read-only bit — applying POSIX modes would be
+        # theater, not protection.
+        if os.name != "nt" and self.db_path.parent.name == "nametag":
             os.chmod(self.db_path.parent, 0o700)
         # check_same_thread=False because MCP servers run tool calls on worker
         # threads; the lock below serializes all access, which is correct for a
@@ -254,7 +271,7 @@ class Store:
             self._migrate()
             self._seed_vocabulary()
             self._bootstrap()
-        if self.db_path.exists():
+        if os.name != "nt" and self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 
     def _migrate(self):

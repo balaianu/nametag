@@ -606,3 +606,56 @@ def test_semantic_writes_are_journaled(store):
     store.relate("Ada", "Bob", "peer")
     types = {e["type"] for e in store.events()}
     assert {"observed", "introduced", "noted", "linked", "related"} <= types
+
+
+# ---------------------------------------------------------------------------
+# default_db_path: platform conventions
+# ---------------------------------------------------------------------------
+
+
+def test_default_path_linux_xdg_default(monkeypatch):
+    from pathlib import Path
+
+    from nametag.store import default_db_path
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert default_db_path() == Path.home() / ".local" / "share" / "nametag" / "nametag.db"
+
+
+def test_default_path_linux_xdg_override(monkeypatch, tmp_path):
+    from nametag.store import default_db_path
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "custom"))
+    assert default_db_path() == tmp_path / "custom" / "nametag" / "nametag.db"
+
+
+def test_default_path_macos(monkeypatch):
+    from pathlib import Path
+
+    from nametag.store import default_db_path
+
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert (
+        default_db_path()
+        == Path.home() / "Library" / "Application Support" / "nametag" / "nametag.db"
+    )
+
+
+def test_default_path_windows_appdata(monkeypatch, tmp_path):
+    from nametag.store import default_db_path
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    assert default_db_path() == tmp_path / "roaming" / "nametag" / "nametag.db"
+
+
+def test_default_path_windows_fallback_without_appdata(monkeypatch):
+    from pathlib import Path
+
+    from nametag.store import default_db_path
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.delenv("APPDATA", raising=False)
+    assert default_db_path() == Path.home() / "AppData" / "Roaming" / "nametag" / "nametag.db"
