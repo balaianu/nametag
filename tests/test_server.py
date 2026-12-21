@@ -105,7 +105,11 @@ def test_main_entrypoint_starts(tmp_path):
         stderr=subprocess.PIPE,
     )
     try:
-        # initialize handshake: server must respond to a real MCP initialize
+        # initialize handshake: server must respond to a real MCP initialize.
+        # communicate() rather than raw pipe reads: a blocking readline cannot
+        # distinguish "child slow" from "child dead", and on Windows the pipe
+        # discipline differs enough that the difference matters. The timeout
+        # keeps a hung server a test failure rather than a stuck suite.
         init = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -116,10 +120,19 @@ def test_main_entrypoint_starts(tmp_path):
                 "clientInfo": {"name": "test", "version": "0"},
             },
         }
-        proc.stdin.write((json.dumps(init) + "\n").encode())
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        assert line, "no response to initialize"
+        try:
+            out, err = proc.communicate((json.dumps(init) + "\n").encode(), timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            raise AssertionError(
+                f"server did not answer initialize within 10s; stderr: {err.decode(errors='replace')}"
+            )
+        line = out.splitlines()[0] if out.splitlines() else b""
+        assert line, (
+            "no response to initialize; "
+            f"exit code {proc.returncode}, stderr: {err.decode(errors='replace')}"
+        )
         response = json.loads(line)
         assert response.get("result", {}).get("serverInfo", {}).get("name") == "nametag"
     finally:
