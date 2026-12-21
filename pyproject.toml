@@ -1,6 +1,6 @@
 [project]
 name = "nametag"
-version = "0.3.0"
+version = "0.3.1"
 description = "First-person social memory for agents: who is this, and what are they to me"
 readme = "README.md"
 requires-python = ">=3.10"
