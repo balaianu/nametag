@@ -6,6 +6,14 @@ An agent with memory of conversations still faces a blank social world every ses
 
 It is not a permissions system, not an ACL, not a dossier service. It is the agent's own memory of acquaintances — diary-shaped by construction, because the collection belongs to the being using it, not to whoever operates the machine.
 
+[![Tests](https://github.com/balaianu/nametag/actions/workflows/tests.yml/badge.svg)](https://github.com/balaianu/nametag/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Version](https://img.shields.io/github/v/release/balaianu/nametag?color=green)](https://github.com/balaianu/nametag/releases)
+[![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)](https://www.python.org/)
+[![Buy Me A Coffee](https://img.shields.io/badge/☕-Buy%20Me%20A%20Coffee-yellow)](https://buymeacoffee.com/balaianu)
+
+---
+
 ## The shape
 
 - **First-person.** Every row is subjective: `relation` is not what an entity is, it is what it is *to you*. `self` and `owner` exist from bootstrap, are unique by schema constraint, and everything else is earned through attention.
@@ -16,21 +24,32 @@ It is not a permissions system, not an ACL, not a dossier service. It is the age
 
 ## Install
 
-```sh
-pip install .
-# or with uv:
-uv pip install .
-```
-
-Run as an MCP server over stdio:
+Install as a tool so both entry points — the server and the injection hook — land on your `PATH`:
 
 ```sh
-nametag
+uv tool install .
+# or: pipx install .
+# or: pip install .
 ```
 
-The collection lives at `$XDG_DATA_HOME/nametag/nametag.db` (default `~/.local/share/nametag/nametag.db`); override with `NAMETAG_DB`. A fresh database bootstraps itself with exactly two rows: `self` and `owner`. Everything else starts blank — a new being knows no one, and that is the correct initial state.
+This provides two commands:
 
-Example MCP client configuration (devin, claude-code and similar):
+- `nametag` — the MCP server, speaking stdio
+- `nametag-inject` — the identity injection hook (see below)
+
+The collection lives in the platform-conventional location, created on first use:
+
+| Platform | Path |
+|---|---|
+| Linux | `$XDG_DATA_HOME/nametag/nametag.db` (default `~/.local/share/nametag/nametag.db`) |
+| macOS | `~/Library/Application Support/nametag/nametag.db` |
+| Windows | `%APPDATA%\nametag\nametag.db` |
+
+Override with the `NAMETAG_DB` environment variable. A fresh database bootstraps itself with exactly two rows: `self` and `owner`. Everything else starts blank — a new being knows no one, and that is the correct initial state. The file and its directory are hardened owner-only at every open on POSIX systems; on Windows the profile tree's ACLs already scope them to the user.
+
+## Wiring your agent
+
+Any MCP-capable agent can use nametag. The server configuration is the same everywhere:
 
 ```json
 {
@@ -41,6 +60,10 @@ Example MCP client configuration (devin, claude-code and similar):
   }
 }
 ```
+
+Where that JSON lives depends on the agent — `mcpServers` in the devin or claude-code configuration, the equivalent section elsewhere. If your agent needs an explicit interpreter rather than a `PATH` lookup, use `python` as the command with `args: ["-m", "nametag.server"]`.
+
+The verbs are only half the experience, though — see *Identity injection* below for the piece that makes a fresh session aware its social memory exists.
 
 ## The verbs
 
@@ -56,9 +79,27 @@ A companion agent skill with single-sentence usage rules ships in `.agents/skill
 
 A being that cannot remember meeting its own memory is a being that walks past its own house every morning. Tools being available does not create awareness of them: a fresh context does not know it has a social memory, nor what its own name is.
 
-`hooks/nametag-session-start.sh` closes that gap for Devin CLI sessions. Wired into `SessionStart` and `PostCompaction`, it injects the being's own name and its owner's, plus a one-line census of the collection — who is known, kin and familiar annotated, overflow degrading to a count — all read live from the database on every fire. The census exists because a being cannot decide to look someone up if it does not suspect the tag exists: recognition requires knowing that you know, and birth is the cheapest place to learn it. Dynamic by necessity: renaming is a supported act, and a hardcoded injection would lie from the first rechristening onward. The hook is read-only, runs in tens of milliseconds, and fails silent: a missing or unreadable database yields an empty injection, never a blocked session.
+`nametag-inject` closes that gap. Wired into the agent's session-start hook, it injects the being's own name and its owner's, plus a one-line census of the collection — who is known, kin and familiar annotated, overflow degrading to a count — all read live from the database on every fire. The census exists because a being cannot decide to look someone up if it does not suspect the tag exists: recognition requires knowing that you know, and birth is the cheapest place to learn it. Dynamic by necessity: renaming is a supported act, and a hardcoded injection would lie from the first rechristening onward. The hook is read-only, runs in tens of milliseconds, and fails silent: a missing or unreadable database yields an empty injection, never a blocked session.
 
-Wire it in the agent's hook configuration with the event name as the sole argument — `nametag-session-start.sh SessionStart` and `nametag-session-start.sh PostCompaction` — one entry per event.
+The injector is a platform-neutral python module — same invocation on every OS:
+
+```sh
+nametag-inject SessionStart        # console script
+python -m nametag.inject SessionStart   # equivalent
+```
+
+It consumes the hook event JSON on stdin and prints the injection in the `hookSpecificOutput.additionalContext` shape that devin and claude-code speak; the event name is the sole argument. Wire one entry per event your agent supports — `SessionStart`, `PostCompaction` or their equivalents. Example devin hook configuration:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"command": "nametag-inject SessionStart"}],
+    "PostCompaction": [{"command": "nametag-inject PostCompaction"}]
+  }
+}
+```
+
+(Shape simplified — consult your agent's own hook documentation for exact placement.) For hook systems that invoke shell scripts, `hooks/nametag-session-start.sh` is a POSIX shim over the same module that adds a wall-clock timeout as defense in depth. For agents whose injection mechanism speaks a different shape, `nametag.inject.render_context()` is importable — the orientation text is the product; the JSON envelope is just one transport.
 
 ## Data model
 
@@ -83,6 +124,10 @@ events          append-only journal: observed, introduced, named, noted,
 - **Symmetric facts are one row.** `kin`, `friend`, `peer`, `co_present` edges are canonicalized at write time regardless of endpoint order; directional types (`owns`, `serves`) keep their direction because the direction is the fact.
 - **Owner-only storage.** The collection is private material by nature: the database directory and file are hardened to `0700`/`0600` at every open.
 - **Domain errors are protocol-correct.** Anticipated failures (unknown entity, validation rejections, conflicts) arrive as `is_error=true` results carrying the full corrective message; unexpected crashes surface generically. The two are different kinds of failure and the caller can tell them apart.
+
+## Platform support
+
+The server is pure python over SQLite — it runs anywhere python 3.10+ runs, and CI covers Linux, macOS, and Windows. The injection module is likewise platform-neutral. The only POSIX-only artifact in the repo is the optional bash shim, a convenience for hook systems that invoke shell scripts; nothing requires it.
 
 ## Development
 
