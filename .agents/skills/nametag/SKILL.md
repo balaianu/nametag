@@ -16,7 +16,7 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 - `observe` when you notice someone worth remembering — noticing is cheap, background noise is not worth it.
 - `resolve` when a handle or id appears and you need to know who it is *before* you respond.
 - `recall` when you are about to interact with someone and want everything you know about them.
-- `lookup` when you remember part of a name or handle but not the exact platform and id.
+- `lookup` when you remember part of a name, a handle, or even the substance — note text is searched too, because what survives is often 'the maintainer in Argentina' rather than the name.
 - `list_entities` when you want orientation: who do I know, who is familiar, who have I seen lately.
 - `note` when you learn something about them worth keeping — one fact per note, a sentence or two, never an essay.
 - `introduce` when someone presents themselves or your owner points someone out — not when you decide what to call them.
@@ -24,6 +24,7 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 - `link` when you realize two accounts are the same being — 'this handle is also them'.
 - `graduate` when your stance toward someone actually changes — never because a counter or threshold says so.
 - `relate` for the graph around you that does not involve you — 'this bot serves that person', 'these two are kin'.
+- `events` when you want to know what changed in your collection — the journal of your own deliberate acts, newest first.
 
 ## Semantics you must not misread
 
@@ -33,7 +34,7 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 4. **self and owner are fixed points.** They exist from bootstrap, they are unique, and graduation can never touch them. Everything else is earned.
 5. **A conflict on `link` is information, not an error to route around.** If an account is already linked elsewhere, two entities may be one being — investigate, because merging is deliberately unsupported.
 6. **Notes are short or they are noise.** One fact or observation per note, a sentence or two at most — they accumulate and are never overwritten, so verbose entries become a diary you will not skim. Three things to say means three notes.
-7. **Entity references accept a uuid or an exact display name.** If a name is ambiguous you will be told — use the uuid, never guess.
+7. **Entity references accept the literals self and owner, a uuid, or an exact display name.** If a name is ambiguous you will be told — use the uuid, never guess.
 
 ## What this is not
 

@@ -191,10 +191,19 @@ class Store:
     def _find(self, ref: str) -> sqlite3.Row:
         """Resolve a user-facing reference to a nametag row.
 
-        Accepts a uuid or an exact display name (case-insensitive). Names are
-        chosen, personal, and not guaranteed unique; ambiguity is an error,
-        never a coin flip.
+        Accepts the literals 'self' and 'owner' (unique by schema constraint,
+        and the natural first reference any being tries), a uuid, or an exact
+        display name (case-insensitive). Names are chosen, personal, and not
+        guaranteed unique; ambiguity is an error, never a coin flip.
         """
+        lowered = ref.lower()
+        if lowered in ("self", "owner"):
+            row = self.conn.execute(
+                "SELECT * FROM nametags WHERE to_self = ?", (lowered,)
+            ).fetchone()
+            if row:
+                return row
+            raise NametagError(f"no {lowered} row exists in this collection")
         row = self.conn.execute("SELECT * FROM nametags WHERE uuid = ?", (ref,)).fetchone()
         if row:
             return row
@@ -306,16 +315,44 @@ class Store:
 
     @_locked
     def lookup(self, text: str, limit: int = 10) -> list[dict]:
-        """Fuzzy find by display name or account handle fragment."""
+        """Fuzzy find by display name, account handle fragment, or note content.
+
+        The note-content path exists because what survives in memory is often
+        the substance rather than the name — 'the maintainer in Argentina',
+        not 'Martin'. Entries matched only through notes carry a note_excerpt
+        so the caller can judge the hit without a second round-trip."""
         like = f"%{text}%"
         rows = self.conn.execute(
             "SELECT DISTINCT n.* FROM nametags n"
             " LEFT JOIN accounts a ON a.nametag = n.uuid"
             " WHERE (n.name IS NOT NULL AND n.name LIKE ?) OR a.platform_id LIKE ?"
+            " OR EXISTS (SELECT 1 FROM notes nt WHERE nt.nametag = n.uuid AND nt.text LIKE ?)"
             " ORDER BY n.created_at LIMIT ?",
-            (like, like, limit),
+            (like, like, like, limit),
         ).fetchall()
-        return [self._compact(r) for r in rows]
+        out = []
+        lowered = text.lower()
+        for r in rows:
+            entry = self._compact(r)
+            direct = r["name"] is not None and lowered in r["name"].lower()
+            if not direct:
+                direct = self.conn.execute(
+                    "SELECT 1 FROM accounts WHERE nametag = ? AND platform_id LIKE ? LIMIT 1",
+                    (r["uuid"], like),
+                ).fetchone() is not None
+            if not direct:
+                hit = self.conn.execute(
+                    "SELECT text FROM notes WHERE nametag = ? AND text LIKE ?"
+                    " ORDER BY created_at LIMIT 1",
+                    (r["uuid"], like),
+                ).fetchone()
+                if hit:
+                    excerpt = hit["text"]
+                    if len(excerpt) > 140:
+                        excerpt = excerpt[:140].rstrip() + "…"
+                    entry["note_excerpt"] = excerpt
+            out.append(entry)
+        return out
 
     @_locked
     def list_entities(
@@ -354,6 +391,40 @@ class Store:
     # ------------------------------------------------------------------
     # writes
     # ------------------------------------------------------------------
+
+    @_locked
+    def events(
+        self,
+        limit: int = 20,
+        since: str | None = None,
+        type_: str | None = None,
+    ) -> list[dict]:
+        """Read the event log: what changed in the collection and when.
+
+        Deliberate acts are journaled at write time; without a read path the
+        journal is write-only and drift is invisible. Ordered newest first.
+        """
+        clauses, params = [], []
+        if since is not None:
+            clauses.append("created_at > ?")
+            params.append(since)
+        if type_ is not None:
+            clauses.append("type = ?")
+            params.append(type_)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT type, payload, created_at FROM events{where}"
+            " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [
+            {
+                "type": r["type"],
+                "payload": json.loads(r["payload"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     @_locked
     def observe(

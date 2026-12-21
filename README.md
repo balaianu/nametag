@@ -44,7 +44,7 @@ Example MCP client configuration (devin, claude-code and similar):
 
 ## The verbs
 
-**Reads** — `resolve` (exact platform+id to entity, the hot path), `recall` (full tag: accounts, notes, edges, timestamps), `lookup` (fuzzy name/handle fragment), `list_entities` (browse by kind/relation/recency).
+**Reads** — `resolve` (exact platform+id to entity, the hot path), `recall` (full tag: accounts, notes, edges, timestamps), `lookup` (fuzzy name/handle fragment and note content — substance survives when names don't), `list_entities` (browse by kind/relation/recency), `events` (the journal of deliberate acts — what changed, newest first).
 
 **Writes** — `observe` (first attention, creates blank tags), `note` (diary write), `name` (deliberate christening — yours to give), `introduce` (assertion-shaped creation, upgrades blank tags in place; account optional — a being known only by reputation enters with provenance and no accounts, the account attaches later through `link`), `link` (this account is also them), `graduate` (the opinion act), `relate` (typed edges between any two entities).
 

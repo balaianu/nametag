@@ -75,11 +75,23 @@ def recall(entity: str) -> dict:
 
 @mcp.tool()
 def lookup(text: str, limit: int = 10) -> list:
-    """Fuzzy search by display name or account handle fragment, for when you
-    remember part of a name or handle but not the exact platform and id.
-    Returns a compact list (uuid, kind, relation, name). Use resolve instead
-    when you have the exact platform and id — it is precise and cheaper."""
+    """Fuzzy search by display name, account handle fragment, or note content,
+    for when you remember part of what you know but not the exact platform
+    and id. What survives in memory is often the substance rather than the
+    name — 'the maintainer in Argentina' — so note text is searched too, and
+    entries matched only through notes carry a note_excerpt for judging the
+    hit. Use resolve instead when you have the exact platform and id."""
     return _call(get_store().lookup, text, limit)
+
+
+@mcp.tool()
+def events(limit: int = 20, since: str | None = None, type: str | None = None) -> list:
+    """Read the event log: what changed in your collection and when. Every
+    deliberate act is journaled — introductions, christenings, graduations —
+    newest first. Use this to notice drift after time away, or to audit what
+    you actually did versus what you remember doing. Optional since (ISO
+    timestamp) and type filters."""
+    return _call(get_store().events, limit, since, type)
 
 
 @mcp.tool()

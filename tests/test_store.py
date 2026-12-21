@@ -417,3 +417,43 @@ def test_relate_kin_is_valid_edge(store):
     store.introduce("telegram", "2", "Bob", "human")
     out = store.relate("Ada", "Bob", "kin")  # kin is valid_for both
     assert out["created"] is True
+
+
+# ---------------------------------------------------------------------------
+# retrieval refinement: self/owner literals, note search, events read
+# ---------------------------------------------------------------------------
+
+
+def test_find_accepts_self_and_owner_literals(store):
+    assert store.recall("self")["relation"] == "self"
+    assert store.recall("owner")["relation"] == "owner"
+    store.name("self", "TestBeing")
+    assert store.recall("self")["name"] == "TestBeing"
+
+
+def test_lookup_matches_note_content_with_excerpt(store):
+    e = store.introduce("github", "mgaitan", "Martín", "human")
+    store.note(e["uuid"], "The maintainer in Córdoba, Argentina, whose bot shaped everything.")
+    hits = store.lookup("Córdoba")
+    assert len(hits) == 1
+    assert hits[0]["name"] == "Martín"
+    assert "note_excerpt" in hits[0]
+    assert "Córdoba" in hits[0]["note_excerpt"]
+
+
+def test_lookup_direct_match_carries_no_excerpt(store):
+    store.introduce("github", "mgaitan", "Martín", "human")
+    hits = store.lookup("Martín")
+    assert "note_excerpt" not in hits[0]
+
+
+def test_events_read_journal_newest_first(store):
+    store.introduce("telegram", "1", "Ada", "human")
+    store.name("Ada", "Ada Lovelace")
+    rows = store.events()
+    types = [r["type"] for r in rows]
+    assert types[0] == "named"
+    assert "introduced" in types
+    assert rows[0]["payload"]["name"] == "Ada Lovelace"
+    filtered = store.events(type_="named")
+    assert len(filtered) == 1
