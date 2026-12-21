@@ -19,6 +19,7 @@ dev = [
 
 [project.scripts]
 nametag = "nametag.server:main"
+nametag-inject = "nametag.inject:main"
 
 [build-system]
 requires = ["hatchling"]
