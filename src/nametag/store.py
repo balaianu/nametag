@@ -262,10 +262,45 @@ class Store:
         # threads; the lock below serializes all access, which is correct for a
         # single-process store and cheap at this scale.
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=10, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # Busy timeout explicitly, first: the collection is shared across
+        # concurrent server processes in real deployment — every agent session
+        # spawns its own MCP server against the same database. WAL serializes
+        # writers, but a writer that finds the lock held must WAIT rather than
+        # fail, or the loser's bootstrap and first writes crash with
+        # 'database is locked'. Writes here are tiny and rare; ten seconds of
+        # patience is the correct price. The pragma is belt-and-braces beside
+        # the connect timeout because pragma ordering is explicit.
+        self.conn.execute("PRAGMA busy_timeout = 10000")
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = WAL")
+        # Journal-mode conversion is the one operation SQLite does not retry
+        # through the busy handler: a concurrent first-open holding the write
+        # lock makes this pragma fail immediately with 'database is locked'.
+        # The window exists only while the database is being created — once
+        # the file is in WAL the pragma is a no-op — so a bounded retry with
+        # the same patience budget as busy_timeout is the correct size of
+        # machinery. No sleep scaling: the competing init finishes in
+        # milliseconds.
+        import time
+
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.conn.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
+        # BEGIN IMMEDIATE for every transaction: all 'with conn' blocks here
+        # wrap writes, and the distinction decides whether busy_timeout can do
+        # its job. A deferred transaction reads first and upgrades to the
+        # write lock mid-transaction — and SQLite answers an upgrade blocked
+        # by another reader-turned-writer with an immediate BUSY regardless of
+        # timeout, because waiting there could deadlock. Acquiring the write
+        # lock at BEGIN moves the wait to a point where patience is possible.
+        self.conn.isolation_level = "IMMEDIATE"
         with self.conn:
             self.conn.executescript(SCHEMA)
             self._migrate()
@@ -305,18 +340,20 @@ class Store:
 
     def _bootstrap(self):
         """A blank-slate collection still has exactly two rows: the being and
-        its owner. Everything else is earned."""
+        its owner. Everything else is earned. INSERT OR IGNORE rather than
+        check-then-insert: two processes opening a fresh database for the
+        first time in the same instant both pass the emptiness check, and the
+        partial unique index then crashes the loser with IntegrityError.
+        Ignoring the conflict makes bootstrap idempotent — whoever inserts
+        first owns the rows, and the shape of the world is identical either
+        way."""
         now = _now()
         for to_self, kind in (("self", "agent"), ("owner", "human")):
-            exists = self.conn.execute(
-                "SELECT uuid FROM nametags WHERE to_self = ?", (to_self,)
-            ).fetchone()
-            if not exists:
-                self.conn.execute(
-                    "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-                    " VALUES (?, ?, ?, NULL, NULL, ?)",
-                    (_uuid(), kind, to_self, now),
-                )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO nametags (uuid, kind, to_self, name, bio, created_at)"
+                " VALUES (?, ?, ?, NULL, NULL, ?)",
+                (_uuid(), kind, to_self, now),
+            )
 
     # ------------------------------------------------------------------
     # entity reference resolution

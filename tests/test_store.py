@@ -742,3 +742,40 @@ def test_observe_pure_recurrence_stays_silent_but_fill_is_journaled(store):
     assert len(evts) == 2  # first sighting + the fill
     assert evts[0]["payload"]["kind_filled"] == "bot"
     assert evts[0]["payload"]["recurrence"] is True
+
+
+def test_concurrent_first_open_does_not_crash(tmp_path):
+    """Two processes opening a fresh database in the same instant: the race
+    the single-process design cannot rule out, because nothing coordinates
+    two separate invocations of the server. Bootstrap must be idempotent."""
+    import threading
+
+    path = tmp_path / "race.db"
+    errors = []
+
+    def open_store():
+        try:
+            s = Store(path)
+            s.close()
+        except Exception as e:  # noqa: BLE001 — the test's job is zero exceptions
+            errors.append(e)
+
+    for _ in range(5):
+        if path.exists():
+            path.unlink()
+        for suffix in ("-wal", "-shm"):
+            side = tmp_path / f"race.db{suffix}"
+            if side.exists():
+                side.unlink()
+        threads = [threading.Thread(target=open_store) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, f"concurrent bootstrap crashed: {errors[0]}"
+        s = Store(path)
+        rows = s.conn.execute(
+            "SELECT COUNT(*) c FROM nametags WHERE to_self IN ('self', 'owner')"
+        ).fetchone()
+        assert rows["c"] == 2
+        s.close()
