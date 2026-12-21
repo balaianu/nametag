@@ -24,13 +24,15 @@ It is not a permissions system, not an ACL, not a dossier service. It is the age
 
 ## Install
 
-Install as a tool so both entry points — the server and the injection hook — land on your `PATH`:
+One line, any OS — no installer script needed, because the tooling already is one:
 
 ```sh
-uv tool install .
-# or: pipx install .
-# or: pip install .
+uv tool install git+https://github.com/balaianu/nametag
+# or with pipx:
+pipx install git+https://github.com/balaianu/nametag
 ```
+
+Installing as a tool (rather than into a project venv) is not a preference, it is load-bearing: both entry points — the server and the injection hook — must land on your `PATH` for the hook wiring to resolve them. From a clone, `uv tool install .` or `pipx install .` does the same thing.
 
 This provides two commands:
 
