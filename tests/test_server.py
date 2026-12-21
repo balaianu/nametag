@@ -43,11 +43,11 @@ def test_verbs_roundtrip_through_server_functions(store):
     assert len(hits) == 1
 
 
-def test_errors_come_back_as_data(store):
-    out = server.recall("nobody-here")
-    assert "error" in out
-    out = server.graduate("nobody", "kin")
-    assert "error" in out
+def test_domain_errors_raise_as_tool_errors(store):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match="no entity found"):
+        server.recall("missing-being")
 
 
 def test_stdio_end_to_end(tmp_path):
@@ -73,7 +73,7 @@ def test_stdio_end_to_end(tmp_path):
                 tools = await session.list_tools()
                 names = {t.name for t in tools.tools}
                 assert {
-                    "resolve", "recall", "lookup", "list_entities",
+                    "resolve", "recall", "lookup", "list_entities", "events",
                     "observe", "note", "name", "introduce",
                     "link", "graduate", "relate",
                 } <= names

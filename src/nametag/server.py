@@ -13,7 +13,9 @@ import os
 import sys
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
+from nametag import __version__
 from nametag.store import NametagError, Store, default_db_path
 
 _store: Store | None = None
@@ -28,6 +30,7 @@ def get_store() -> Store:
 
 mcp = MCPServer(
     "nametag",
+    version=__version__,
     instructions=(
         "Nametag is your own first-person social memory: a collection of who you have "
         "met, what they are to you, and how you know it. Every write is your deliberate "
@@ -39,12 +42,15 @@ mcp = MCPServer(
 
 
 def _call(fn, *args, **kwargs):
-    """Uniform error shape: expected failures come back as data the agent can
-    read and correct, not as transport errors."""
+    """Domain failures are anticipated failures: they reach the caller as
+    is_error=true results carrying the full corrective message, which the
+    caller reads to correct course. Unexpected crashes surface generically —
+    an sqlite failure is not something a being can correct by reading, and
+    the protocol distinction between the two is exactly right."""
     try:
         return fn(*args, **kwargs)
     except NametagError as e:
-        return {"error": str(e)}
+        raise ToolError(str(e)) from e
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +160,7 @@ def introduce(
     platform: str | None = None,
     platform_id: str | None = None,
     provenance: str = "asserted",
+    reporter: str | None = None,
 ) -> dict:
     """Record an introduction: someone presented themselves, or your owner
     pointed someone out. Creates the entity with name and kind in one act. If
@@ -163,20 +170,29 @@ def introduce(
     no account token: a being known only by reputation still enters the
     collection, and the account attaches later through link. provenance:
     'asserted' when the owner or the entity itself stated it, 'reported' when
-    a third party told you, 'observed' is rare here. kind must be one of:
-    human, agent, bot, service, unknown."""
-    return _call(get_store().introduce, platform, platform_id, entity_name, kind, provenance)
+    a third party told you — reported provenance requires reporter, because
+    hearsay with no named source is a claim with its chain of custody cut.
+    kind must be one of: human, agent, bot, service, unknown."""
+    return _call(
+        get_store().introduce, platform, platform_id, entity_name, kind, provenance, reporter
+    )
 
 
 @mcp.tool()
-def link(entity: str, platform: str, platform_id: str, provenance: str = "observed") -> dict:
+def link(
+    entity: str,
+    platform: str,
+    platform_id: str,
+    provenance: str = "observed",
+    reporter: str | None = None,
+) -> dict:
     """Declare that an additional account belongs to an entity you already
     know: 'this handle is also them'. If the account is already linked to a
     DIFFERENT entity, the call fails and reports the conflict — two entities
     turning out to be one is a merge, which is deliberately unsupported, so
     investigate before acting. Never use link to move an account away from an
-    entity."""
-    return _call(get_store().link, entity, platform, platform_id, provenance)
+    entity. reported provenance requires reporter — the source of the hearsay."""
+    return _call(get_store().link, entity, platform, platform_id, provenance, reporter)
 
 
 @mcp.tool()
