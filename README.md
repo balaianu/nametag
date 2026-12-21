@@ -69,10 +69,20 @@ accounts        platform+platform_id -> nametag, provenance, first/last seen
 relation_types  controlled vocabulary, valid_for self/edge/both
 edges           subject -> object, type, provenance, reporter, first/last seen
 notes           diary entries, accumulate, never overwritten
-events          append-only log: named, introduced, relation_changed
+events          append-only journal: observed, introduced, named, noted,
+                linked, related, relation_changed
 ```
 
-Uniqueness of `self` and `owner` is enforced by partial unique indexes — the schema owns the invariant, not discipline. Conflicting account links are reported, never silently rewritten.
+## Invariants the implementation owns
+
+- **Schema-level uniqueness** of `self` and `owner` through partial unique indexes — the schema owns the invariant, not discipline. Conflicting account links are reported, never silently rewritten.
+- **Atomic writes.** Multi-statement writes run inside transactions: a failure mid-write rolls the partial mutation back completely, so no later unrelated commit can resurrect half an act.
+- **Write-boundary validation.** Names, handles, and ids are stripped of control characters and length-capped at write time — they are interpolated into agent context by the injection hook, so the write boundary is the one chokepoint that matters. Empty input is rejected, and `self`/`owner` are reserved literals that can never be ordinary names (an entity so named would be permanently shadowed). The hook additionally re-sanitizes at render time, because databases written before validation existed — or by anything else — still reach the injection.
+- **Provenance only strengthens.** `observed` outranks `asserted` outranks `reported`: a re-introduction may raise hearsay to witnessing, never the reverse. `reported` provenance requires naming the reporter on accounts exactly as it always has on edges.
+- **The journal is honest and complete for semantic writes.** Every act that creates or mutates semantic content is journaled — pure recurrence thickening (a repeated sighting, an already-known edge) is evidence, not a new fact, and stays silent. Re-introduction events record what storage *kept*, with rejected inputs preserved as evidence of what was claimed.
+- **Symmetric facts are one row.** `kin`, `friend`, `peer`, `co_present` edges are canonicalized at write time regardless of endpoint order; directional types (`owns`, `serves`) keep their direction because the direction is the fact.
+- **Owner-only storage.** The collection is private material by nature: the database directory and file are hardened to `0700`/`0600` at every open.
+- **Domain errors are protocol-correct.** Anticipated failures (unknown entity, validation rejections, conflicts) arrive as `is_error=true` results carrying the full corrective message; unexpected crashes surface generically. The two are different kinds of failure and the caller can tell them apart.
 
 ## Development
 

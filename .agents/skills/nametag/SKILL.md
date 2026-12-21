@@ -30,11 +30,11 @@ Nametag is your own social memory, not a database someone else maintains. Every 
 
 1. **stranger is never stored.** An entity with no relation is a stranger by definition; there is no stranger value to set, only the absence of one. Graduating someone *back* to stranger is honest and allowed.
 2. **Relations are opinions, not measurements.** Interaction counts, timestamps, and recurrence are evidence; the relation is your judgment about what someone is to you. Two beings with identical histories may legitimately disagree.
-3. **Provenance is how you know, and it changes what a fact is worth.** `observed` is your own witnessing, `asserted` is what the owner or the entity itself stated, `reported` is third-party hearsay and requires naming the reporter. Never write hearsay as if you witnessed it.
+3. **Provenance is how you know, and it changes what a fact is worth.** `observed` is your own witnessing, `asserted` is what the owner or the entity itself stated, `reported` is third-party hearsay and requires naming the reporter. Never write hearsay as if you witnessed it. Provenance only ever strengthens — witnessing can raise an old assertion, but no act silently downgrades what a fact is worth.
 4. **self and owner are fixed points.** They exist from bootstrap, they are unique, and graduation can never touch them. Everything else is earned.
 5. **A conflict on `link` is information, not an error to route around.** If an account is already linked elsewhere, two entities may be one being — investigate, because merging is deliberately unsupported.
 6. **Notes are short or they are noise.** One fact or observation per note, a sentence or two at most — they accumulate and are never overwritten, so verbose entries become a diary you will not skim. Three things to say means three notes.
-7. **Entity references accept the literals self and owner, a uuid, or an exact display name.** If a name is ambiguous you will be told — use the uuid, never guess.
+7. **Entity references accept the literals self and owner, a uuid, or an exact display name.** If a name is ambiguous you will be told — use the uuid, never guess. `self` and `owner` can never be given as ordinary names to anyone — an entity so named would be unreachable forever, and the tool refuses it.
 
 ## What this is not
 
