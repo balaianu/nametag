@@ -3,6 +3,7 @@ plus one true end-to-end stdio JSON-RPC smoke test."""
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 
@@ -62,7 +63,7 @@ def test_stdio_end_to_end(tmp_path):
             command=sys.executable,
             args=["-m", "nametag.server"],
             env={
-                "PATH": "/usr/bin:/bin",
+                **os.environ,
                 "NAMETAG_DB": str(tmp_path / "e2e.db"),
                 "PYTHONPATH": "src",
             },
@@ -95,8 +96,12 @@ def test_main_entrypoint_starts(tmp_path):
     """The console entrypoint boots, prints the collection path, and stays up."""
     proc = subprocess.Popen(
         [sys.executable, "-m", "nametag.server"],
+        # Inherit the parent environment rather than replacing it: a fully
+        # replaced env strips SystemRoot on Windows, and Winsock then fails
+        # to initialize (WinError 10106) inside the mcp import chain. The
+        # test controls what it needs to control through overrides.
         env={
-            "PATH": "/usr/bin:/bin",
+            **os.environ,
             "NAMETAG_DB": str(tmp_path / "entry.db"),
             "PYTHONPATH": "src",
         },
@@ -126,8 +131,9 @@ def test_main_entrypoint_starts(tmp_path):
             proc.kill()
             out, err = proc.communicate()
             raise AssertionError(
-                f"server did not answer initialize within 10s; stderr: {err.decode(errors='replace')}"
-            )
+                "server did not answer initialize within 10s; "
+                f"stderr: {err.decode(errors='replace')}"
+            ) from None
         line = out.splitlines()[0] if out.splitlines() else b""
         assert line, (
             "no response to initialize; "
