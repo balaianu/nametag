@@ -8,7 +8,7 @@ license = { text = "MIT" }
 authors = []
 
 dependencies = [
-    "mcp>=2.0.0",
+    "mcp>=2.0.0,<3.0.0",
 ]
 
 [project.optional-dependencies]
