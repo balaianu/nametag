@@ -169,6 +169,15 @@ def name(entity: str, new_name: str) -> dict:
 
 
 @mcp.tool()
+def describe(entity: str, bio: str | None = None) -> dict:
+    """Set the entity's bio: your current one-paragraph sketch of who they
+    are. Unlike notes — which accumulate — the bio is the present tense and
+    replacing it is the point. Omit bio or pass null to clear. The journal
+    records the act, not the text."""
+    return _call(get_store().describe, entity, bio)
+
+
+@mcp.tool()
 def introduce(
     entity_name: str,
     kind: Literal["human", "agent", "bot", "service", "unknown"],
@@ -322,7 +331,10 @@ def doctor() -> int:
 
     def check(ok: bool, label: str, detail: str = ""):
         nonlocal failures
-        print(f"  {'ok' if ok else 'FAIL'}  {label}" + (f" — {detail}" if detail and not ok else ""))
+        line = f"  {'ok' if ok else 'FAIL'}  {label}"
+        if detail and not ok:
+            line += f" — {detail}"
+        print(line)
         if not ok:
             failures += 1
 

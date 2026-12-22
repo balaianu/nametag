@@ -198,17 +198,17 @@ def test_list_includes_self_and_owner_unfiltered(store):
 
 
 def test_introduce_accountless_reputation_entry(store):
-    e = store.introduce(None, None, "Liviu", "human", provenance="reported", reporter_ref="owner")
+    e = store.introduce(None, None, "Talin", "human", provenance="reported", reporter_ref="owner")
     assert e["accountless"] is True
     row = store.recall(e["uuid"])
-    assert row["name"] == "Liviu"
+    assert row["name"] == "Talin"
     assert row["accounts"] == []
 
 
 def test_introduce_accountless_duplicate_name_refused(store):
-    store.introduce(None, None, "Liviu", "human", provenance="reported", reporter_ref="owner")
+    store.introduce(None, None, "Talin", "human", provenance="reported", reporter_ref="owner")
     with pytest.raises(NametagError, match="already exists"):
-        store.introduce(None, None, "Liviu", "human", provenance="reported", reporter_ref="owner")
+        store.introduce(None, None, "Talin", "human", provenance="reported", reporter_ref="owner")
 
 
 def test_introduce_accountless_duplicate_even_when_named_entity_has_accounts(store):
@@ -219,19 +219,19 @@ def test_introduce_accountless_duplicate_even_when_named_entity_has_accounts(sto
 
 def test_introduce_half_account_is_error(store):
     with pytest.raises(NametagError, match="together"):
-        store.introduce("telegram", None, "Liviu", "human")
+        store.introduce("telegram", None, "Talin", "human")
     with pytest.raises(NametagError, match="together"):
-        store.introduce(None, "123", "Liviu", "human")
+        store.introduce(None, "123", "Talin", "human")
 
 
 def test_accountless_entity_accepts_account_later_via_link(store):
-    e = store.introduce(None, None, "Liviu", "human", provenance="reported", reporter_ref="owner")
-    store.link(e["uuid"], "telegram", "liviu_tg", provenance="asserted")
-    row = store.recall("Liviu")
+    e = store.introduce(None, None, "Talin", "human", provenance="reported", reporter_ref="owner")
+    store.link(e["uuid"], "telegram", "talin_tg", provenance="asserted")
+    row = store.recall("Talin")
     assert len(row["accounts"]) == 1
-    assert row["accounts"][0]["platform_id"] == "liviu_tg"
+    assert row["accounts"][0]["platform_id"] == "talin_tg"
     # and resolve now finds the same entity — reputation reconciled with sighting
-    hit = store.resolve("telegram", "liviu_tg")
+    hit = store.resolve("telegram", "talin_tg")
     assert hit["uuid"] == e["uuid"]
 
 
@@ -667,23 +667,23 @@ def test_default_path_windows_fallback_without_appdata(monkeypatch):
 
 
 def test_accountful_introduce_attaches_to_accountless_exact_name(store):
-    a = store.introduce(None, None, "MiNa", "agent", provenance="reported", reporter_ref="owner")
-    b = store.introduce("telegram", "mina123", "MiNa", "agent", provenance="observed")
+    a = store.introduce(None, None, "Zibo", "agent", provenance="reported", reporter_ref="owner")
+    b = store.introduce("telegram", "zibo123", "Zibo", "agent", provenance="observed")
     assert a["uuid"] == b["uuid"]
-    rows = store.conn.execute("SELECT COUNT(*) c FROM nametags WHERE name = 'MiNa'").fetchone()
+    rows = store.conn.execute("SELECT COUNT(*) c FROM nametags WHERE name = 'Zibo'").fetchone()
     assert rows["c"] == 1
     assert b["upgraded"] is True
     assert b["account_attached"] is True
     acc = store.conn.execute(
-        "SELECT * FROM accounts WHERE platform = 'telegram' AND platform_id = 'mina123'"
+        "SELECT * FROM accounts WHERE platform = 'telegram' AND platform_id = 'zibo123'"
     ).fetchone()
     assert acc is not None and acc["nametag"] == a["uuid"]
     assert acc["provenance"] == "observed"
 
 
 def test_attach_match_is_case_insensitive(store):
-    a = store.introduce(None, None, "mina", "agent", provenance="reported", reporter_ref="owner")
-    b = store.introduce("telegram", "x1", "MiNa", "agent")
+    a = store.introduce(None, None, "zibo", "agent", provenance="reported", reporter_ref="owner")
+    b = store.introduce("telegram", "x1", "Zibo", "agent")
     assert a["uuid"] == b["uuid"]
 
 

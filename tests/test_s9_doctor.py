@@ -56,8 +56,9 @@ def test_doctor_flags_collision_forks(db):
 
 
 def test_schema_enums_render():
-    from nametag.server import mcp
     import asyncio
+
+    from nametag.server import mcp
     tools = asyncio.run(mcp.list_tools())
     by_name = {t.name: t for t in tools}
     prov = by_name["introduce"].input_schema["properties"]["provenance"]
@@ -67,8 +68,9 @@ def test_schema_enums_render():
 
 
 def test_removal_verbs_annotated_destructive():
-    from nametag.server import mcp
     import asyncio
+
+    from nametag.server import mcp
     tools = asyncio.run(mcp.list_tools())
     by_name = {t.name: t for t in tools}
     for verb in ("unlink", "unrelate", "forget_note", "forget_entity"):

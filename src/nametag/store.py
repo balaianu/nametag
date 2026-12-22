@@ -279,6 +279,11 @@ class Store:
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), timeout=10, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # Tighten the moment the file exists, before schema or content lands
+        # in it — the window between creation and hardening is exactly as
+        # wide as the first write otherwise.
+        if os.name != "nt" and self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
         # Busy timeout explicitly, first: the collection is shared across
         # concurrent server processes in real deployment — every agent session
         # spawns its own MCP server against the same database. WAL serializes
@@ -1071,6 +1076,29 @@ class Store:
         if shared:
             out["same_name"] = shared
         return out
+
+    @_locked
+    def describe(self, ref: str, bio: str | None) -> dict:
+        """Set the entity's bio: the one-paragraph sketch of who they are,
+        in the being's own words. None clears it. Unlike notes — which
+        accumulate — the bio is the current sketch and replacing it is the
+        point; the journal keeps the lineage of the act, not the text."""
+        row = self._find(ref)
+        if bio is not None:
+            bio = _strip_controls(bio).strip()
+            if len(bio) > MAX_NOTE_LEN:
+                raise NametagError(f"bio exceeds the {MAX_NOTE_LEN}-character cap")
+            if not bio:
+                bio = None
+        with self.conn:
+            self.conn.execute(
+                "UPDATE nametags SET bio = ? WHERE uuid = ?", (bio, row["uuid"])
+            )
+            self._event(
+                "described",
+                {"entity": row["uuid"], "cleared": bio is None},
+            )
+        return {"entity": row["uuid"], "bio": bio}
 
     @_locked
     def introduce(
