@@ -31,3 +31,59 @@ jobs:
 
       - name: Lint
         run: ruff check src tests
+
+  install:
+    # The editable install the test matrix performs never exercises the real
+    # artifact: a malformed pyproject can pass every test while producing a
+    # package nobody can install. This job builds the wheel and installs it
+    # as a tool, exactly as a user would.
+    name: package builds and installs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build the wheel
+        run: python -m pip wheel . --no-deps -w dist
+
+      - name: Install as a tool in isolated dirs
+        env:
+          UV_TOOL_DIR: /tmp/tt-tools
+          UV_TOOL_BIN_DIR: /tmp/tt-bin
+        run: uv tool install dist/*.whl
+
+      - name: Entry points answer
+        run: |
+          /tmp/tt-bin/nametag --version
+          /tmp/tt-bin/nametag --help | grep -q doctor
+
+      - name: Doctor exits zero before first use
+        env:
+          NAMETAG_DB: /tmp/tt-smoke.db
+        run: PATH="/tmp/tt-bin:$PATH" /tmp/tt-bin/nametag doctor
+
+      - name: Server speaks MCP over stdio
+        env:
+          NAMETAG_DB: /tmp/tt-smoke.db
+        run: |
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+            | timeout 15 /tmp/tt-bin/nametag 2>/dev/null | grep -q '"serverInfo"'
+
+      - name: Hook injection renders against the created collection
+        env:
+          NAMETAG_DB: /tmp/tt-smoke.db
+        run: |
+          /tmp/tt-bin/nametag-inject SessionStart < /dev/null | grep -q "You are"
+
+      - name: Uninstall leaves no trace in the tool dirs
+        env:
+          UV_TOOL_DIR: /tmp/tt-tools
+          UV_TOOL_BIN_DIR: /tmp/tt-bin
+        run: |
+          uv tool uninstall nametag
+          test ! -e /tmp/tt-bin/nametag

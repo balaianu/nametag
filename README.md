@@ -24,12 +24,14 @@ nametag doctor
 Upgrading, backing up, removing:
 
 ```sh
-uv tool upgrade nametag                            # upgrade
-cp ~/.local/share/nametag/nametag.db ~/nametag-backup.db   # backup (path per table below)
+uv tool upgrade nametag                            # upgrade — then restart all agent sessions
+sqlite3 ~/.local/share/nametag/nametag.db ".backup ~/nametag-backup.db"   # backup
 uv tool uninstall nametag                          # removes the tooling, never the collection
 ```
 
-The collection is plain SQLite, **unencrypted** — its protection is owner-only file permissions and the machine's own account boundary. Treat it as private material: back it up by copying the file while no session is writing (or use `sqlite3 nametag.db ".backup copy.db"`), restore it by copying back. If you ever need it gone, deleting the file is the whole operation — and `forget_entity` inside it handles single people.
+Restart every agent session after upgrading: an open server keeps running the old code, and cannot see rows written in shapes only the new code understands until it restarts. The collection path varies by platform — the table below has all three.
+
+Back up with sqlite's own `.backup` as above, not a plain file copy: the database runs in WAL mode, and copying the main file can miss recent writes still in the sidecar journal — `.backup` never does. Restore by copying back. The collection is plain SQLite, **unencrypted** — its protection is owner-only file permissions and the machine's own account boundary, so treat it as private material. If you ever need it gone, deleting the file is the whole operation — and `forget_entity` inside it handles single people.
 
 One naming note: the PyPI package called `nametag` is a different, unrelated project. Install from the git URL as above, not from PyPI.
 
@@ -46,17 +48,35 @@ It is not a permissions system, not an ACL, not a dossier service. It is the age
 - **Relations are opinions, not measurements.** Evidence accumulates (first/last seen, recurrence), but graduation — stranger to familiar, familiar to kin — is always a deliberate judgment.
 - **Anything can be undone.** Wrong links, wrong edges, notes that should never have been written, people who ask to be forgotten — all correctable, all journaled as acts without the removed content.
 
-## Install
+## What a session looks like
 
-One line, any OS — no installer script needed, because the tooling already is one:
+The agent meets a handle, the reputation arrives, the tag fills in — real output, abbreviated:
 
-```sh
-uv tool install git+https://github.com/balaianu/nametag
-# or with pipx:
-pipx install git+https://github.com/balaianu/nametag
+```
+observe("github", "andra-dev")            → {"created": true}
 ```
 
-Installing as a tool (rather than into a project venv) is not a preference, it is load-bearing: both entry points — the server and the injection hook — must land on your `PATH` for the hook wiring to resolve them. From a clone, `uv tool install .` or `pipx install .` does the same thing.
+```
+introduce("Andra", "human", platform="github", platform_id="andra-dev")
+    → {"uuid": "22e1de0c-…", "upgraded": true}
+```
+
+The blank tag upgrades in place — no fork. Notes and graduation accumulate; then, any later session:
+
+```
+recall("andra-dev")  →
+{
+  "name": "Andra",
+  "relation": "familiar",
+  "kind": "human",
+  "accounts": [{"platform": "github", "platform_id": "andra-dev"}],
+  "notes": [{"text": "Maintains the build tooling; answers fast…"}]
+}
+```
+
+## Install
+
+The quick-start line above is the whole install — `pipx` works the same way (`pipx install git+https://github.com/balaianu/nametag`). Installing as a tool, rather than into a project venv, is not a preference, it is load-bearing: both entry points — the server and the injection hook — must land on your `PATH` for the hook wiring to resolve them. From a clone, `uv tool install .` or `pipx install .` does the same thing.
 
 This provides two commands:
 
@@ -145,6 +165,8 @@ For hook systems that invoke shell scripts, `hooks/nametag-session-start.sh` is 
 
 **Removal** — `unlink` (this account is not them), `unrelate` (this relation does not hold), `forget_note` (this should never have been written), `forget_entity` (this person asked to be forgotten — total within the collection). All four are journaled without the removed content, annotated destructive so clients can gate them, and `forget_entity` accepts a uuid only, because the one act with no way back admits no ambiguity. Honest limits: notes on *other* entities that mention the person stay (they are those entities' own history), and backups or already-copied files are outside the collection's reach. sqlite overwrites freed pages (`secure_delete`) and forgettings end in a best-effort truncating checkpoint, but residue in files copied before the forgetting is physics, not a bug.
 
+One backup deserves naming: migrations copy the database beside itself before the first migration write, as `nametag.db.backup-<timestamp>` next to the collection (rotated, never more than three). Those copies are frozen before any forgetting that happens after them — if you forget someone and want the forgetting total, `forget_entity` returns the backup paths it can see, and deleting those copies is your call to make, not the collection's.
+
 ### The trust ladder for identity attachment
 
 `introduce` carrying an account and the exact name of an accountless entity attaches the account in place — the reputation gains a face, and no second row is forked. But the claim of sameness in a name equality is exactly as strong as the provenance carrying it, so attachment walks a ladder:
@@ -179,7 +201,7 @@ events          journal of deliberate acts — append-only, with one exception:
 
 - **Schema-level uniqueness** of `self` and `owner` through partial unique indexes — the schema owns the invariant, not discipline. Conflicting account links are reported, never silently rewritten.
 - **Atomic writes.** Multi-statement writes run inside transactions: a failure mid-write rolls the partial mutation back completely, so no later unrelated commit can resurrect half an act.
-- **Write-boundary validation.** Names, handles, and ids are stripped of control characters (quotation marks included — they render inside quotes) and length-capped at write time, because they are interpolated into agent context by the injection hook. Empty input is rejected, and `self`/`owner` are reserved literals that can never be ordinary names. The hook additionally re-sanitizes at render time, because databases written before validation existed — or by anything else — still reach the injection.
+- **Write-boundary validation.** Names, handles, and ids are stripped of control characters and length-capped at write time, because they are interpolated into agent context by the injection hook. Quotation marks are *stored* as given — they are characters people legitimately use — and neutralized at render instead, where the injection strips them before quoting what remains. Empty input is rejected, and `self`/`owner` are reserved literals that can never be ordinary names. The render-time sanitization runs regardless of what wrote the row, because databases written before validation existed — or by anything else — still reach the injection.
 - **Provenance only strengthens, everywhere.** `observed` outranks `asserted` outranks `reported` on entities, accounts and edges alike; strengthening journals what it replaced, and once a claim outgrows hearsay the reporter clears — witnessed truth no longer stands on who said it. `reported` requires naming the reporter, and `recall` surfaces reporters resolved, so the chain of custody is readable without a second round-trip.
 - **The journal is honest and complete for semantic writes.** Every act that creates or mutates semantic content is journaled — pure recurrence thickening is evidence, not a new fact, and stays silent. Removal acts journal without the removed content.
 - **Symmetric facts are one row.** `kin`, `friend`, `peer`, `co_present` edges are canonicalized at write time regardless of endpoint order; directional types (`owns`, `serves`) keep their direction because the direction is the fact.
