@@ -220,7 +220,7 @@ def link(
 
 
 @mcp.tool()
-def graduate(entity: str, relation: Literal["kin", "familiar"]) -> dict:
+def graduate(entity: str, relation: Literal["kin", "familiar", "stranger"]) -> dict:
     """Change what an entity is to you: 'kin', 'familiar', or 'stranger'.
     This is the opinion act — a relation is your stance, not a measurement, so
     graduate when your judgment actually changes, never because a counter or a

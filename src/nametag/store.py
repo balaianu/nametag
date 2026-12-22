@@ -259,6 +259,9 @@ class Store:
         import os
 
         self.db_path = Path(db_path)
+        # Before the connect: sqlite creates the file on open, so afterwards
+        # there is no telling a newborn database from a pre-existing one.
+        self._preexisting = self.db_path.exists() and self.db_path.stat().st_size > 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # The collection is a social memory — notes about real people,
         # relationship stances, hearsay. It is private material by nature, so
@@ -325,27 +328,38 @@ class Store:
         # timeout, because waiting there could deadlock. Acquiring the write
         # lock at BEGIN moves the wait to a point where patience is possible.
         self.conn.isolation_level = "IMMEDIATE"
-        # A database that already holds a life deserves a copy of itself
-        # before new code first rewrites any of it. Detected here, before the
-        # migration transaction opens; the copy is made inside _migrate at
-        # the moment a migration step actually has work to do.
-        self._preexisting = self.db_path.exists() and self.db_path.stat().st_size > 0
-        self._migration_backed_up = False
-        with self.conn:
-            self.conn.executescript(SCHEMA)
+        # Schema DDL runs first and outside the transaction: it is idempotent
+        # by construction (IF NOT EXISTS everywhere) and no user data exists
+        # before the tables do. Everything that touches user data — migration,
+        # vocabulary, bootstrap — is one atomic unit below: a crash anywhere
+        # inside it rolls the world back to before the open, so no later open
+        # ever sees half a migration and mistakes it for done.
+        self.conn.executescript(SCHEMA)
+        if self._migration_writes_pending() and self._preexisting:
+            self._migration_backup()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
             self._migrate()
             self._seed_vocabulary()
             self._bootstrap()
+        except Exception:
+            self.conn.rollback()
+            self.conn.close()
+            raise
+        else:
+            self.conn.commit()
         if os.name != "nt" and self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 
+    MAX_MIGRATION_BACKUPS = 3
+
     def _migration_backup(self):
-        """One owner-only copy beside the database, taken before the first
-        migration write this open. Repeat case-fixups in later opens — an
-        old server can keep writing mixed case — do not re-copy: the backup
-        is a before-migration snapshot, not a changelog."""
-        if self._migration_backed_up or not self._preexisting:
-            return
+        """One owner-only copy beside the database, taken before the
+        migration transaction opens. Rotates: an outdated server can keep
+        writing mixed case, making every open produce work, and every agent
+        session is an open — without a cap the copies fill the disk. The
+        oldest copies we created are the least useful, so they are the ones
+        that go."""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         dest = self.db_path.with_name(f"{self.db_path.name}.backup-{stamp}")
         target = sqlite3.connect(str(dest))
@@ -355,7 +369,53 @@ class Store:
             target.close()
         if os.name != "nt":
             os.chmod(dest, 0o600)
-        self._migration_backed_up = True
+        copies = sorted(self.db_path.parent.glob(f"{self.db_path.name}.backup-*"))
+        for old_copy in copies[:-self.MAX_MIGRATION_BACKUPS]:
+            try:
+                old_copy.unlink()
+            except OSError:
+                pass
+
+    def migration_backups_visible(self) -> list[str]:
+        """Paths of migration backup copies next to this collection. Surfaced
+        because they predate any forgetting: their content is frozen at
+        migration time, and the owner deciding what happens to them must be
+        able to find them."""
+        return [
+            str(p)
+            for p in sorted(self.db_path.parent.glob(f"{self.db_path.name}.backup-*"))
+        ]
+
+    def _migration_writes_pending(self) -> bool:
+        """Read-only detection of migration work, run before the transaction
+        opens. Counts only work that changes rows — column additions,
+        backfills, case fixes and merges. A cross-entity collision that can
+        only be journaled once and otherwise left in place is not enough:
+        backing up for it at every open would fill the disk for no gain."""
+        acct_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "reporter" not in acct_cols:
+            return True
+        nt_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(nametags)").fetchall()
+        }
+        if "provenance" not in nt_cols:
+            return True
+        for acc in self.conn.execute(
+            "SELECT uuid, nametag, platform, platform_id FROM accounts"
+            " WHERE platform != lower(platform)"
+        ).fetchall():
+            siblings = self.conn.execute(
+                "SELECT nametag FROM accounts WHERE lower(platform) = lower(?)"
+                " AND platform_id = ?",
+                (acc["platform"], acc["platform_id"]),
+            ).fetchall()
+            # Lone mixed-case rows lowercase; groups inside one entity merge.
+            # Both are writes. Only cross-entity forks are not.
+            if len(siblings) <= 1 or len({s["nametag"] for s in siblings}) == 1:
+                return True
+        return False
 
     def _alter_add(self, table: str, column_def: str):
         """ALTER TABLE ADD COLUMN tolerant of a concurrent first-open running
@@ -384,14 +444,12 @@ class Store:
             for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
         }
         if "reporter" not in cols:
-            self._migration_backup()
             self._alter_add("accounts", "reporter TEXT REFERENCES nametags(uuid)")
         ncols = {
             row[1]
             for row in self.conn.execute("PRAGMA table_info(nametags)").fetchall()
         }
         if "provenance" not in ncols:
-            self._migration_backup()
             self._alter_add("nametags", "provenance TEXT")
             self._alter_add("nametags", "reporter TEXT REFERENCES nametags(uuid)")
             for ev in self.conn.execute(
@@ -471,7 +529,6 @@ class Store:
         ).fetchall()
         if not rows:
             return
-        self._migration_backup()
         groups = {}
         for acc in self.conn.execute("SELECT * FROM accounts").fetchall():
             groups.setdefault((acc["platform"].lower(), acc["platform_id"]), []).append(acc)
@@ -511,17 +568,23 @@ class Store:
             mixed = sorted({m["platform"] for m in members if m["platform"] != low_plat})
             if not mixed:
                 continue
-            already = self.conn.execute(
-                "SELECT 1 FROM events WHERE type = 'platform_case_collision'"
-                " AND payload LIKE ?",
-                (f'%"{low_plat}"%',),
-            ).fetchone()
+            member_uuids = sorted(m["uuid"] for m in members)
+            already = False
+            for ev in self.conn.execute(
+                "SELECT payload FROM events WHERE type = 'platform_case_collision'"
+            ).fetchall():
+                try:
+                    past = json.loads(ev["payload"])
+                except (ValueError, TypeError):
+                    continue
+                if sorted(past.get("accounts", [])) == member_uuids:
+                    already = True
+                    break
             if not already:
                 self._event(
                     "platform_case_collision",
                     {
                         "platform": low_plat,
-                        "platform_id": pid,
                         "variants": sorted({m["platform"] for m in members}),
                         "accounts": [m["uuid"] for m in members],
                     },
@@ -1717,10 +1780,18 @@ class Store:
     # Keys in event payloads that carry outsider-influenced content. The
     # redaction below overwrites these values wholesale inside the forgotten
     # entity's own events — never by substring, never in anyone else's
-    # history, never touching uuids, types or times.
+    # history, never touching uuids, types or times. The map is per event
+    # type because the same key name means different things across types:
+    # 'subject' is a uuid in edge events but a platform/handle string in
+    # provenance_strengthened, and the handle is exactly what forgetting
+    # must erase.
     JOURNAL_CONTENT_KEYS = ("name", "previous", "input_name", "platform_id")
+    JOURNAL_CONTENT_KEYS_BY_TYPE = {
+        "provenance_strengthened": JOURNAL_CONTENT_KEYS + ("subject",),
+    }
 
-    def _redact_event_payload(self, payload: dict, entity_uuid: str) -> dict:
+    def _redact_event_payload(self, payload: dict, entity_uuid: str,
+                              event_type: str | None = None) -> dict:
         """Structural redaction of one journal payload. Only events whose
         entity IS the forgotten uuid — or whose edge endpoints include it —
         are touched at all; inside those, only the content keys are blanked.
@@ -1735,7 +1806,8 @@ class Store:
         if not touches:
             return payload
         out = dict(payload)
-        for key in self.JOURNAL_CONTENT_KEYS:
+        keys = self.JOURNAL_CONTENT_KEYS_BY_TYPE.get(event_type, self.JOURNAL_CONTENT_KEYS)
+        for key in keys:
             if key in out and isinstance(out[key], str):
                 out[key] = "[forgotten]"
         return out
@@ -1778,12 +1850,12 @@ class Store:
             # Redact the journal structurally: only this entity's own events,
             # only the content keys, values overwritten wholesale. Everyone
             # else's history stays byte-identical.
-            for ev in self.conn.execute("SELECT uuid, payload FROM events").fetchall():
+            for ev in self.conn.execute("SELECT uuid, type, payload FROM events").fetchall():
                 try:
                     payload = json.loads(ev["payload"])
                 except (ValueError, TypeError):
                     continue
-                redacted = self._redact_event_payload(payload, entity_uuid)
+                redacted = self._redact_event_payload(payload, entity_uuid, ev["type"])
                 if redacted is not payload:
                     self.conn.execute(
                         "UPDATE events SET payload = ? WHERE uuid = ?",
@@ -1791,4 +1863,12 @@ class Store:
                     )
             self._event("entity_forgotten", {"entity": entity_uuid})
         self._checkpoint_quietly()
-        return {"forgotten": True, "entity": entity_uuid}
+        out = {"forgotten": True, "entity": entity_uuid}
+        backups = self.migration_backups_visible()
+        if backups:
+            # These predate the forgetting by construction — their content is
+            # frozen at migration time, and erasing them is the owner's call,
+            # not the collection's. But the forgetting is incomplete while
+            # they exist, and silent incompleteness is a lie.
+            out["backup_files"] = backups
+        return out
