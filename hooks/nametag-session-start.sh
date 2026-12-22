@@ -12,7 +12,8 @@
 # timeout, every failure degrading to an empty injection); the guard is
 # defense in depth for a hook that must never cost a session.
 #
-# stdin:  hook event JSON (flows through to the module, which consumes it)
+# stdin:  hook event JSON (unused by the module, which deliberately does not
+#         read it — reading would block manual invocations for no benefit)
 # stdout: JSON with hookSpecificOutput.additionalContext, or {} on any failure
 
 set -uo pipefail
