@@ -677,12 +677,26 @@ class Store:
                 "SELECT * FROM accounts WHERE nametag = ? ORDER BY first_seen", (row["uuid"],)
             )
         ]
+        # The full tag, within reason: past fifty notes the answer stops
+        # being recall and starts being a context bomb. The most recent
+        # survive — the oldest are what time is for — and the total stays
+        # visible so the cap never lies by omission.
+        note_rows = self.conn.execute(
+            "SELECT rowid, * FROM notes WHERE nametag = ?"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 51",
+            (row["uuid"],),
+        ).fetchall()
+        total_notes = self.conn.execute(
+            "SELECT COUNT(*) c FROM notes WHERE nametag = ?", (row["uuid"],)
+        ).fetchone()["c"]
+        shown = sorted(note_rows[:50], key=lambda n: (n["created_at"], n["rowid"]))
         out["notes"] = [
             {"uuid": n["uuid"], "text": n["text"], "created_at": n["created_at"]}
-            for n in self.conn.execute(
-                "SELECT * FROM notes WHERE nametag = ? ORDER BY created_at", (row["uuid"],)
-            )
+            for n in shown
         ]
+        out["notes_total"] = total_notes
+        if total_notes > len(shown):
+            out["notes_truncated"] = True
         edges = []
         for e in self.conn.execute(
             "SELECT * FROM edges WHERE subject = ? OR object = ? ORDER BY first_seen",
@@ -727,15 +741,25 @@ class Store:
         # The text is a literal fragment, not a pattern — unescaped wildcards
         # would make lookup('%') match everything and call it a search.
         like = f"%{_escape_like(text)}%"
+        # Ranked, not merely filtered: what survives in memory is often the
+        # substance, but when the being remembers the NAME, the person must
+        # not drown under older rows whose notes merely mention it. Exact
+        # names lead, direct name/handle matches follow, note-only hits tail.
         rows = self.conn.execute(
-            "SELECT DISTINCT n.* FROM nametags n"
+            "SELECT DISTINCT n.*, CASE"
+            " WHEN lower(n.name) = lower(?) THEN 0"
+            " WHEN (n.name IS NOT NULL AND n.name LIKE ? ESCAPE '\\')"
+            "  OR EXISTS (SELECT 1 FROM accounts ac WHERE ac.nametag = n.uuid"
+            "  AND ac.platform_id LIKE ? ESCAPE '\\') THEN 1"
+            " ELSE 2 END AS rank"
+            " FROM nametags n"
             " LEFT JOIN accounts a ON a.nametag = n.uuid"
             " WHERE (n.name IS NOT NULL AND n.name LIKE ? ESCAPE '\\')"
             " OR a.platform_id LIKE ? ESCAPE '\\'"
             " OR EXISTS (SELECT 1 FROM notes nt WHERE nt.nametag = n.uuid"
             " AND nt.text LIKE ? ESCAPE '\\')"
-            " ORDER BY n.created_at LIMIT ?",
-            (like, like, like, limit),
+            " ORDER BY rank, n.created_at LIMIT ?",
+            (text, like, like, like, like, like, limit),
         ).fetchall()
         out = []
         lowered = text.lower()

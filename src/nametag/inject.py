@@ -21,7 +21,9 @@ agent hook system on any OS:
 
     python -m nametag.inject SessionStart
 
-stdin carries the hook event payload; it is consumed and unused. stdout is a
+stdin carries the hook event payload, which is unused and deliberately not
+read — reading would block a manual invocation on the terminal for no benefit.
+stdout is a
 single JSON object in the hookSpecificOutput shape that devin and claude-code
 speak; other agents can adapt the rendered context however their injection
 mechanism requires — render_context() is importable for exactly that purpose.
@@ -42,10 +44,11 @@ from nametag.store import default_db_path
 
 def resolve_db_path() -> Path:
     """The hook must read the same memory the tools act on: honor the same
-    override the server honors. Divergence here means injecting one
-    collection's identity into sessions running against another."""
+    override the server honors, tilde expansion included. Divergence here
+    means injecting one collection's identity into sessions running against
+    another."""
     override = os.environ.get("NAMETAG_DB")
-    return Path(override) if override else default_db_path()
+    return Path(override).expanduser() if override else default_db_path()
 
 
 def safe_name(value: str) -> str:
@@ -189,12 +192,10 @@ def render_context(db: Path) -> str | None:
 
 
 def main() -> None:
-    # Consume stdin (hook event payload); content is not needed.
-    try:
-        sys.stdin.read()
-    except Exception:
-        pass
-
+    # stdin carries the hook event payload, which this injection does not
+    # use — and deliberately does not read: read() blocks until EOF, so a
+    # manual invocation would hang on a terminal for no benefit. Hook hosts
+    # close stdin after writing; small payloads fit the pipe either way.
     event = sys.argv[1] if len(sys.argv) > 1 else "SessionStart"
 
     try:

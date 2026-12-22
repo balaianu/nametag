@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -22,10 +23,20 @@ from nametag.store import NametagError, Store, default_db_path
 _store: Store | None = None
 
 
+def resolve_db_env():
+    """The collection path as the environment asks for it. '~' is expanded
+    here and only here — a literal tilde directory beside the working tree
+    is the kind of surprise that costs an afternoon."""
+    from pathlib import Path
+
+    override = os.environ.get("NAMETAG_DB")
+    return Path(override).expanduser() if override else default_db_path()
+
+
 def get_store() -> Store:
     global _store
     if _store is None:
-        _store = Store(os.environ.get("NAMETAG_DB") or default_db_path())
+        _store = Store(resolve_db_env())
     return _store
 
 
@@ -104,7 +115,9 @@ def events(limit: int = 20, since: str | None = None, type: str | None = None) -
 
 @mcp.tool()
 def list_entities(
-    kind: str | None = None, relation: str | None = None, limit: int = 50
+    kind: Literal["human", "agent", "bot", "service", "unknown"] | None = None,
+    relation: Literal["self", "owner", "kin", "familiar", "stranger"] | None = None,
+    limit: int = 50,
 ) -> list:
     """Browse the collection, most recently seen first. Filter by kind
     (human, agent, bot, service, unknown) and/or relation
@@ -158,10 +171,10 @@ def name(entity: str, new_name: str) -> dict:
 @mcp.tool()
 def introduce(
     entity_name: str,
-    kind: str,
+    kind: Literal["human", "agent", "bot", "service", "unknown"],
     platform: str | None = None,
     platform_id: str | None = None,
-    provenance: str = "asserted",
+    provenance: Literal["asserted", "observed", "reported"] = "asserted",
     reporter: str | None = None,
 ) -> dict:
     """Record an introduction: someone presented themselves, or your owner
@@ -185,7 +198,7 @@ def link(
     entity: str,
     platform: str,
     platform_id: str,
-    provenance: str = "observed",
+    provenance: Literal["asserted", "observed", "reported"] = "observed",
     reporter: str | None = None,
 ) -> dict:
     """Declare that an additional account belongs to an entity you already
@@ -198,7 +211,7 @@ def link(
 
 
 @mcp.tool()
-def graduate(entity: str, relation: str) -> dict:
+def graduate(entity: str, relation: Literal["kin", "familiar"]) -> dict:
     """Change what an entity is to you: 'kin', 'familiar', or 'stranger'.
     This is the opinion act — a relation is your stance, not a measurement, so
     graduate when your judgment actually changes, never because a counter or a
@@ -212,8 +225,8 @@ def graduate(entity: str, relation: str) -> dict:
 def relate(
     subject: str,
     object: str,
-    relation_type: str,
-    provenance: str = "observed",
+    relation_type: Literal["kin", "friend", "peer", "co_present", "owns", "serves"],
+    provenance: Literal["asserted", "observed", "reported"] = "observed",
     reporter: str | None = None,
 ) -> dict:
     """Record a typed relation between two entities (neither need be you):
@@ -260,7 +273,7 @@ def unrelate(
     edge_uuid: str | None = None,
     subject: str | None = None,
     object: str | None = None,
-    relation_type: str | None = None,
+    relation_type: Literal["kin", "friend", "peer", "co_present", "owns", "serves"] | None = None,
 ) -> dict:
     """Remove an edge: this relation does not hold, or never did. Destructive
     and journaled. Edge uuid preferred (recall exposes it); the subject,
@@ -297,10 +310,112 @@ def forget_entity(entity_uuid: str) -> dict:
     return _call(get_store().forget_entity, entity_uuid)
 
 
+def doctor() -> int:
+    """Operational truth about the collection, in plain lines.
+
+    Each check prints one line; the exit code is zero only when everything
+    checked out. This is the first command to run when something feels off —
+    and after install, before the memory is trusted."""
+    db = resolve_db_env()
+    print(f"collection: {db}")
+    failures = 0
+
+    def check(ok: bool, label: str, detail: str = ""):
+        nonlocal failures
+        print(f"  {'ok' if ok else 'FAIL'}  {label}" + (f" — {detail}" if detail and not ok else ""))
+        if not ok:
+            failures += 1
+
+    exists = db.exists()
+    check(exists, "collection file exists")
+    if not exists:
+        print("nothing more to check — the collection is created on first use")
+        return 1
+    try:
+        store = Store(db)
+    except Exception as e:
+        check(False, "collection opens", str(e))
+        print("restore from a backup or move the file aside to start fresh")
+        return 1
+
+    row = store.conn.execute("PRAGMA integrity_check").fetchone()
+    check(row[0] == "ok", "sqlite integrity", row[0])
+
+    accts_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(accounts)")}
+    nt_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(nametags)")}
+    check(
+        "reporter" in accts_cols and "provenance" in nt_cols,
+        "schema is current (migrations applied)",
+    )
+
+    if os.name != "nt":
+        mode = db.stat().st_mode & 0o777
+        check(mode == 0o600, "collection file is owner-only", oct(mode))
+        dmode = db.parent.stat().st_mode & 0o777
+        check(
+            db.parent.name != "nametag" or dmode == 0o700,
+            "collection directory is owner-only",
+            oct(dmode),
+        )
+
+    forks = store.events(type_="platform_case_collision", limit=100)
+    check(
+        not forks,
+        "no unrepaired platform-case forks",
+        f"{len(forks)} collision(s) journaled — repair with unlink by account uuid",
+    )
+
+    mixed = store.conn.execute(
+        "SELECT COUNT(*) c FROM accounts WHERE platform != lower(platform)"
+    ).fetchone()["c"]
+    check(mixed == 0, "platform names normalized")
+
+    counts = {
+        t: store.conn.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
+        for t in ("nametags", "accounts", "edges", "notes", "events")
+    }
+    print(
+        "  census: "
+        + ", ".join(f"{n} {t}" for t, n in counts.items())
+    )
+    store.close()
+    return 1 if failures else 0
+
+
 def main():
-    db = os.environ.get("NAMETAG_DB") or default_db_path()
+    if len(sys.argv) > 1 and sys.argv[1] == "doctor":
+        sys.exit(doctor())
+    if "--version" in sys.argv[1:]:
+        print(f"nametag {__version__}")
+        return
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print(
+            "nametag — first-person social memory MCP server\n"
+            "\n"
+            "usage: nametag [--help] [--version]\n"
+            "\n"
+            "Runs an MCP server on stdio. Configure it in your agent's MCP\n"
+            "settings; there is no interactive mode. The collection lives at\n"
+            "the platform-conventional path unless NAMETAG_DB overrides it.\n"
+            "nametag-inject is the session-hook companion for identity\n"
+            "orientation at session start."
+        )
+        return
+    db = resolve_db_env()
     print(f"nametag: collection at {db}", file=sys.stderr)
-    get_store()
+    try:
+        get_store()
+    except Exception as e:
+        # A corrupt or unreadable collection is an operational fact the
+        # operator must act on, not a traceback to decode. The original
+        # error stays visible underneath for the technically inclined.
+        print(
+            f"nametag: cannot open the collection at {db}: {e}.\n"
+            "If the file is corrupt, restore from a backup or move it aside\n"
+            "to start fresh; migrations and integrity checks run at open.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     mcp.run()
 
 
