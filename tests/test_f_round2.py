@@ -90,8 +90,10 @@ def test_pure_collision_does_not_backup_every_open(tmp_path):
                  " platform_id TEXT, provenance TEXT, first_seen TEXT, last_seen TEXT)")
     conn.execute("INSERT INTO nametags VALUES ('e1','human',NULL,'Aster',NULL,'2025-01-01')")
     conn.execute("INSERT INTO nametags VALUES ('e2','human',NULL,'Bryn',NULL,'2025-01-01')")
-    conn.execute("INSERT INTO accounts VALUES ('a1','e1','GitHub','shared','observed','2025-01-01','2025-01-01')")
-    conn.execute("INSERT INTO accounts VALUES ('a2','e2','github','shared','observed','2025-01-01','2025-01-01')")
+    conn.execute("INSERT INTO accounts VALUES"
+                 " ('a1','e1','GitHub','shared','observed','2025-01-01','2025-01-01')")
+    conn.execute("INSERT INTO accounts VALUES"
+                 " ('a2','e2','github','shared','observed','2025-01-01','2025-01-01')")
     conn.commit()
     conn.close()
     for _ in range(3):
@@ -138,7 +140,8 @@ def test_second_fork_same_platform_journaled(store, tmp_path):
     for plat_id, suffix in (("shared-1", "1"), ("shared-2", "2")):
         a = store.introduce("github", plat_id, f"Aster{suffix}", "human")
         b = store.introduce("telegram", f"tg-{suffix}", f"Bryn{suffix}", "human")
-        store.conn.execute("UPDATE accounts SET platform = 'GitHub' WHERE nametag = ?", (a["uuid"],))
+        store.conn.execute("UPDATE accounts SET platform = 'GitHub' WHERE nametag = ?",
+                           (a["uuid"],))
         store.conn.execute(
             "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
             " first_seen, last_seen) VALUES (?, ?, 'github', ?, 'observed',"
@@ -154,7 +157,7 @@ def test_second_fork_same_platform_journaled(store, tmp_path):
 def test_graduate_to_stranger_over_mcp(store):
     ent = store.introduce("github", "v-gh", "Vesna", "human")
     store.graduate(ent["uuid"], "familiar")
-    out = store.graduate(ent["uuid"], "stranger")
+    store.graduate(ent["uuid"], "stranger")
     assert store.recall(ent["uuid"])["relation"] == "stranger"
 
 
@@ -165,3 +168,43 @@ def test_forget_entity_returns_backup_paths(store, tmp_path):
     ent = store.introduce("github", "v-gh", "Vesna", "human")
     out = store.forget_entity(ent["uuid"])
     assert any("backup" in p for p in out.get("backup_files", []))
+
+
+def test_recall_caps_total_note_bytes(store):
+    ent = store.introduce("github", "v-gh", "Vesna", "human")
+    for _i in range(30):
+        store.note(ent["uuid"], "x" * 1000)  # 30 KB total
+    out = store.recall(ent["uuid"])
+    total = sum(len(n["text"]) for n in out["notes"])
+    assert total <= 8192 + 1000  # one note may straddle the boundary
+    assert len(out["notes"]) < 30
+    assert out.get("notes_truncated") is True
+
+
+def test_recall_pages_back_to_oldest(store):
+    ent = store.introduce("github", "v-gh", "Vesna", "human")
+    for i in range(60):
+        store.note(ent["uuid"], f"memory {i:02d}")
+    first_page = store.recall(ent["uuid"])
+    assert len(first_page["notes"]) == 50
+    nxt = first_page["notes_next_offset"]
+    second_page = store.recall(ent["uuid"], notes_offset=nxt)
+    texts = {n["text"] for n in second_page["notes"]}
+    assert "memory 00" in texts  # the oldest note is reachable
+    # and reachable means forgettable
+    target = next(n for n in second_page["notes"] if n["text"] == "memory 00")
+    store.forget_note(target["uuid"])
+    assert "memory 00" not in {
+        n["text"] for n in store.recall(ent["uuid"], notes_offset=nxt)["notes"]
+    }
+
+
+def test_read_tools_annotated_read_only():
+    import asyncio
+
+    from nametag.server import mcp
+    tools = asyncio.run(mcp.list_tools())
+    by_name = {t.name: t for t in tools}
+    for verb in ("resolve", "recall", "lookup", "events", "list_entities"):
+        ann = by_name[verb].annotations
+        assert ann is not None and ann.read_only_hint is True, verb

@@ -10,6 +10,7 @@ issue.
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 from typing import Literal
 
@@ -21,6 +22,14 @@ from nametag import __version__
 from nametag.store import NametagError, Store, default_db_path
 
 _store: Store | None = None
+
+_DESTRUCTIVE = ToolAnnotations(
+    destructiveHint=True, readOnlyHint=False, idempotentHint=False, openWorldHint=False
+)
+_READ_ONLY = ToolAnnotations(
+    destructiveHint=False, readOnlyHint=True, idempotentHint=True, openWorldHint=False
+)
+
 
 
 def resolve_db_env():
@@ -71,7 +80,7 @@ def _call(fn, *args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def resolve(platform: str, platform_id: str) -> dict | None:
     """Look up exactly one account token: the hot path when a message or event
     names someone by handle or id. Returns the entity (uuid, kind, relation,
@@ -82,17 +91,17 @@ def resolve(platform: str, platform_id: str) -> dict | None:
     return _call(get_store().resolve, platform, platform_id)
 
 
-@mcp.tool()
-def recall(entity: str) -> dict:
+@mcp.tool(annotations=_READ_ONLY)
+def recall(entity: str, notes_offset: int = 0) -> dict:
     """Pull the full tag for one entity: kind, relation, name, notes, all known
     accounts, all edges in both directions, sighting timestamps. Use this when
     you are about to interact with someone and want everything you know, or
     when deciding whether your stance toward them has changed. Accepts a uuid
     or exact display name."""
-    return _call(get_store().recall, entity)
+    return _call(get_store().recall, entity, notes_offset=notes_offset)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def lookup(text: str, limit: int = 10) -> list:
     """Fuzzy search by display name, account handle fragment, or note content,
     for when you remember part of what you know but not the exact platform
@@ -103,7 +112,7 @@ def lookup(text: str, limit: int = 10) -> list:
     return _call(get_store().lookup, text, limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def events(limit: int = 20, since: str | None = None, type: str | None = None) -> list:
     """Read the event log: what changed in your collection and when. Every
     deliberate act is journaled — introductions, christenings, graduations —
@@ -113,7 +122,7 @@ def events(limit: int = 20, since: str | None = None, type: str | None = None) -
     return _call(get_store().events, limit, since, type)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY)
 def list_entities(
     kind: Literal["human", "agent", "bot", "service", "unknown"] | None = None,
     relation: Literal["self", "owner", "kin", "familiar", "stranger"] | None = None,
@@ -196,7 +205,16 @@ def introduce(
     'asserted' when the owner or the entity itself stated it, 'reported' when
     a third party told you — reported provenance requires reporter, because
     hearsay with no named source is a claim with its chain of custody cut.
-    kind must be one of: human, agent, bot, service, unknown."""
+    kind must be one of: human, agent, bot, service, unknown.
+
+    Trust rules that protect identity: a face-match on the account token
+    attaches this introduction to an existing row ONLY when exactly one
+    stranger holds it and nothing contradicts the merge — self, owner, kin
+    and familiar rows never absorb an account by name or by accident, and
+    'reported' hearsay never moves identity at all. When several rows could
+    match, the call fails with the candidate list instead of guessing: a
+    wrong attach is far worse than a delayed one, because recall answers
+    'this IS them' from what is written here."""
     return _call(
         get_store().introduce, platform, platform_id, entity_name, kind, provenance, reporter
     )
@@ -215,7 +233,14 @@ def link(
     DIFFERENT entity, the call fails and reports the conflict — two entities
     turning out to be one is a merge, which is deliberately unsupported, so
     investigate before acting. Never use link to move an account away from an
-    entity. reported provenance requires reporter — the source of the hearsay."""
+    entity. reported provenance requires reporter — the source of the hearsay.
+
+    Trust rules: linking onto self or owner is how those identities gain
+    accounts at all — deliberate, explicit, exactly this verb. Linking onto
+    kin or familiar is equally deliberate. What link never does is happen
+    silently as a side effect of introduce or observe: if you did not mean
+    to move identity, no other verb moves it. A link proven wrong is undone
+    with unlink, journaled without the removed content."""
     return _call(get_store().link, entity, platform, platform_id, provenance, reporter)
 
 
@@ -252,10 +277,6 @@ def relate(
 # ---------------------------------------------------------------------------
 # removal — destructive verbs, annotated so clients can gate them
 # ---------------------------------------------------------------------------
-
-_DESTRUCTIVE = ToolAnnotations(
-    destructiveHint=True, readOnlyHint=False, idempotentHint=False, openWorldHint=False
-)
 
 
 @mcp.tool(annotations=_DESTRUCTIVE)
@@ -322,9 +343,12 @@ def forget_entity(entity_uuid: str) -> dict:
 def doctor() -> int:
     """Operational truth about the collection, in plain lines.
 
-    Each check prints one line; the exit code is zero only when everything
-    checked out. This is the first command to run when something feels off —
-    and after install, before the memory is trusted."""
+    Read-only by construction: the collection is opened through sqlite's
+    read-only URI mode, so doctor can never be the thing that migrates —
+    a pending migration is reported, not applied. Each check prints one
+    line; the exit code is zero only when everything checked out. This is
+    the first command to run when something feels off — and after install,
+    before the memory is trusted."""
     db = resolve_db_env()
     print(f"collection: {db}")
     failures = 0
@@ -338,27 +362,48 @@ def doctor() -> int:
         if not ok:
             failures += 1
 
+    # A memory is only as good as the wiring feeding it. Both entry points
+    # must resolve on PATH — the server for the agent, the injector for the
+    # hook — because a hook pointing at a missing command fails in silence.
+    import shutil
+    for cmd in ("nametag", "nametag-inject"):
+        found = shutil.which(cmd)
+        check(found is not None, f"{cmd} on PATH", "not found — is the package installed?")
+        if found:
+            print(f"       at {found}")
+
     exists = db.exists()
-    check(exists, "collection file exists")
     if not exists:
-        print("nothing more to check — the collection is created on first use")
-        return 1
+        print("  ok    collection not created yet — that is normal before first use")
+        print("the server creates it the first time the agent uses the memory")
+        return 0 if failures == 0 else 1
+
     try:
-        store = Store(db)
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
     except Exception as e:
-        check(False, "collection opens", str(e))
+        check(False, "collection opens read-only", str(e))
         print("restore from a backup or move the file aside to start fresh")
         return 1
 
-    row = store.conn.execute("PRAGMA integrity_check").fetchone()
+    row = conn.execute("PRAGMA integrity_check").fetchone()
     check(row[0] == "ok", "sqlite integrity", row[0])
 
-    accts_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(accounts)")}
-    nt_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(nametags)")}
+    accts_cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
+    nt_cols = {r[1] for r in conn.execute("PRAGMA table_info(nametags)")}
+    migration_pending = not ("reporter" in accts_cols and "provenance" in nt_cols)
     check(
-        "reporter" in accts_cols and "provenance" in nt_cols,
+        not migration_pending,
         "schema is current (migrations applied)",
+        "migration pending — it applies on next use; nothing is wrong yet",
     )
+    if migration_pending:
+        # The remaining checks inspect the live shape of the data and would
+        # report against a schema that is about to change. Honest doctoring
+        # stops here and asks for one real use first.
+        print("run any nametag command once, then doctor again for the full checkup")
+        conn.close()
+        return 1
 
     if os.name != "nt":
         mode = db.stat().st_mode & 0o777
@@ -370,27 +415,84 @@ def doctor() -> int:
             oct(dmode),
         )
 
-    forks = store.events(type_="platform_case_collision", limit=100)
+    # A fork is a live condition of the account rows — two entities holding
+    # the same platform identity under different case spellings. The journal
+    # remembers repaired forks forever, so counting its events would cry
+    # wolf about a repair already done.
+    forks = conn.execute(
+        """
+        SELECT lower(platform) lp, platform_id, COUNT(DISTINCT nametag) entities
+        FROM accounts GROUP BY lp, platform_id
+        HAVING entities > 1
+        """
+    ).fetchall()
+    # Only case-split groups are forks; exact-case duplicates are a
+    # different anomaly and surface in integrity, not here.
+    case_forks = [
+        f for f in forks
+        if len({r["platform"] for r in conn.execute(
+            "SELECT platform FROM accounts WHERE lower(platform) = ? AND platform_id = ?",
+            (f["lp"], f["platform_id"]),
+        )}) > 1
+    ]
     check(
-        not forks,
+        not case_forks,
         "no unrepaired platform-case forks",
-        f"{len(forks)} collision(s) journaled — repair with unlink by account uuid",
+        f"{len(case_forks)} fork(s) live — repair with unlink by account uuid",
     )
 
-    mixed = store.conn.execute(
-        "SELECT COUNT(*) c FROM accounts WHERE platform != lower(platform)"
-    ).fetchone()["c"]
-    check(mixed == 0, "platform names normalized")
+    # Mixed-case rows inside an unrepaired fork are the fork's symptom, not
+    # a second disease — normalization only failed if rows outside forks
+    # still carry case.
+    lone_mixed = 0
+    for r in conn.execute(
+        "SELECT platform, platform_id FROM accounts WHERE platform != lower(platform)"
+    ):
+        n_entities = conn.execute(
+            "SELECT COUNT(DISTINCT nametag) n FROM accounts"
+            " WHERE lower(platform) = lower(?) AND platform_id = ?",
+            (r["platform"], r["platform_id"]),
+        ).fetchone()["n"]
+        if n_entities <= 1:
+            lone_mixed += 1
+    check(lone_mixed == 0, "platform names normalized", f"{lone_mixed} mixed-case rows")
 
     counts = {
-        t: store.conn.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
+        t: conn.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
         for t in ("nametags", "accounts", "edges", "notes", "events")
     }
     print(
         "  census: "
         + ", ".join(f"{n} {t}" for t, n in counts.items())
     )
-    store.close()
+
+    # What the hook would inject: run the real injector as a subprocess,
+    # exactly as the hook host will — stdin closed, output captured. A
+    # silent hook is the failure a user cannot see any other way.
+    inject_bin = shutil.which("nametag-inject")
+    if inject_bin:
+        import subprocess
+        try:
+            proc = subprocess.run(
+                [inject_bin, "SessionStart"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env={**os.environ, "NAMETAG_DB": str(db)},
+            )
+            out = proc.stdout.strip()
+            check(
+                proc.returncode == 0 and bool(out),
+                "hook injection renders",
+                (proc.stderr.strip() or "no output")[:200],
+            )
+            if proc.returncode == 0 and out:
+                first = out.splitlines()[0] if out.splitlines() else ""
+                print(f"       injects: {first[:90]}")
+        except subprocess.TimeoutExpired:
+            check(False, "hook injection renders", "timed out after 15s")
+    conn.close()
     return 1 if failures else 0
 
 
@@ -405,12 +507,16 @@ def main():
             "nametag — first-person social memory MCP server\n"
             "\n"
             "usage: nametag [--help] [--version]\n"
+            "       nametag doctor\n"
             "\n"
             "Runs an MCP server on stdio. Configure it in your agent's MCP\n"
             "settings; there is no interactive mode. The collection lives at\n"
             "the platform-conventional path unless NAMETAG_DB overrides it.\n"
             "nametag-inject is the session-hook companion for identity\n"
-            "orientation at session start."
+            "orientation at session start.\n"
+            "\n"
+            "doctor is the operational checkup: wiring, integrity, schema,\n"
+            "forks. Run it after install and whenever something feels off."
         )
         return
     db = resolve_db_env()

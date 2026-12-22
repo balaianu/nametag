@@ -532,7 +532,7 @@ class Store:
         groups = {}
         for acc in self.conn.execute("SELECT * FROM accounts").fetchall():
             groups.setdefault((acc["platform"].lower(), acc["platform_id"]), []).append(acc)
-        for (low_plat, pid), members in groups.items():
+        for (low_plat, _pid), members in groups.items():
             if len(members) == 1:
                 only = members[0]
                 if only["platform"] != low_plat:
@@ -717,8 +717,11 @@ class Store:
             return {"uuid": reporter_uuid, "name": None, "kind": None}
         return {"uuid": row["uuid"], "name": row["name"], "kind": row["kind"]}
 
+    RECALL_NOTES_CAP = 50
+    RECALL_NOTES_BYTES = 8192
+
     @_locked
-    def recall(self, ref: str) -> dict:
+    def recall(self, ref: str, notes_offset: int = 0) -> dict:
         """The full tag: everything known about one entity."""
         row = self._find(ref)
         out = self._compact(row)
@@ -745,26 +748,38 @@ class Store:
                 "SELECT * FROM accounts WHERE nametag = ? ORDER BY first_seen", (row["uuid"],)
             )
         ]
-        # The full tag, within reason: past fifty notes the answer stops
-        # being recall and starts being a context bomb. The most recent
-        # survive — the oldest are what time is for — and the total stays
-        # visible so the cap never lies by omission.
+        # The full tag, within reason: recall answers inside a context
+        # window, and fifty long notes are a novel. Both caps apply — count
+        # and total bytes — and either one tripping truncates. The page
+        # offset reaches back into older notes so nothing becomes
+        # unreachable: a note that cannot be seen cannot be forgotten.
         note_rows = self.conn.execute(
             "SELECT rowid, * FROM notes WHERE nametag = ?"
-            " ORDER BY created_at DESC, rowid DESC LIMIT 51",
+            " ORDER BY created_at DESC, rowid DESC",
             (row["uuid"],),
         ).fetchall()
-        total_notes = self.conn.execute(
-            "SELECT COUNT(*) c FROM notes WHERE nametag = ?", (row["uuid"],)
-        ).fetchone()["c"]
-        shown = sorted(note_rows[:50], key=lambda n: (n["created_at"], n["rowid"]))
+        total_notes = len(note_rows)
+        page = note_rows[notes_offset:]
+        kept = []
+        bytes_kept = 0
+        for n in page:
+            if len(kept) >= self.RECALL_NOTES_CAP:
+                break
+            size = len(n["text"].encode("utf-8", "replace"))
+            if kept and bytes_kept + size > self.RECALL_NOTES_BYTES:
+                break
+            kept.append(n)
+            bytes_kept += size
+        shown = sorted(kept, key=lambda n: (n["created_at"], n["rowid"]))
         out["notes"] = [
             {"uuid": n["uuid"], "text": n["text"], "created_at": n["created_at"]}
             for n in shown
         ]
         out["notes_total"] = total_notes
-        if total_notes > len(shown):
+        out["notes_offset"] = notes_offset
+        if total_notes > notes_offset + len(kept):
             out["notes_truncated"] = True
+            out["notes_next_offset"] = notes_offset + len(kept)
         edges = []
         for e in self.conn.execute(
             "SELECT * FROM edges WHERE subject = ? OR object = ? ORDER BY first_seen",
