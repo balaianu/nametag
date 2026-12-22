@@ -1328,3 +1328,217 @@ class Store:
                 },
             )
         return {"edge": edge_uuid, "created": True}
+
+    # ------------------------------------------------------------------
+    # removal — deliberate undo, journaled without the removed content
+    # ------------------------------------------------------------------
+
+    @_locked
+    def unlink(
+        self,
+        platform: str | None = None,
+        platform_id: str | None = None,
+        account_uuid: str | None = None,
+    ) -> dict:
+        """This account is not them after all. Addressable by platform pair
+        or by account uuid — the uuid is the only handle when the stored pair
+        itself is malformed. An unnamed entity losing its last account would
+        become a row nobody can find; that is a forgetting, not an unlink,
+        and the error says so."""
+        by_uuid = account_uuid is not None
+        by_pair = platform is not None or platform_id is not None
+        if by_uuid == by_pair or (by_pair and (platform is None or platform_id is None)):
+            raise NametagError(
+                "unlink takes either an account uuid or a platform pair, not both"
+            )
+        if by_uuid:
+            acc = self.conn.execute(
+                "SELECT * FROM accounts WHERE uuid = ?", (account_uuid,)
+            ).fetchone()
+        else:
+            acc = self.conn.execute(
+                "SELECT * FROM accounts WHERE platform = ? AND platform_id = ?",
+                (platform, platform_id),
+            ).fetchone()
+        if not acc:
+            raise NametagError("no such account")
+        entity = self.conn.execute(
+            "SELECT * FROM nametags WHERE uuid = ?", (acc["nametag"],)
+        ).fetchone()
+        remaining = self.conn.execute(
+            "SELECT COUNT(*) c FROM accounts WHERE nametag = ?",
+            (entity["uuid"],),
+        ).fetchone()["c"]
+        if remaining == 1 and entity["name"] is None:
+            raise NametagError(
+                "unlinking the only account of an unnamed entity strands a row"
+                " nobody can find — if the being should be gone entirely,"
+                " use forget_entity with the uuid"
+            )
+        with self.conn:
+            self.conn.execute("PRAGMA secure_delete = ON")
+            self.conn.execute("DELETE FROM accounts WHERE uuid = ?", (acc["uuid"],))
+            self._event(
+                "unlinked",
+                {"entity": entity["uuid"], "account": acc["uuid"]},
+            )
+        self._checkpoint_quietly()
+        return {"entity": entity["uuid"], "unlinked": True}
+
+    @_locked
+    def unrelate(
+        self,
+        edge_uuid: str | None = None,
+        subject_ref: str | None = None,
+        object_ref: str | None = None,
+        relation_type: str | None = None,
+    ) -> dict:
+        """This relation does not hold. Edge uuid preferred — recall exposes
+        it; the triple form resolves through the same canonicalization relate
+        uses, so symmetric types match regardless of endpoint order."""
+        if edge_uuid is not None:
+            edge = self.conn.execute(
+                "SELECT * FROM edges WHERE uuid = ?", (edge_uuid,)
+            ).fetchone()
+        elif subject_ref and object_ref and relation_type:
+            subject = self._find(subject_ref)
+            obj = self._find(object_ref)
+            su, ou = subject["uuid"], obj["uuid"]
+            if relation_type in SYMMETRIC_EDGE_TYPES and su > ou:
+                su, ou = ou, su
+            edge = self.conn.execute(
+                "SELECT * FROM edges WHERE subject = ? AND object = ? AND type = ?",
+                (su, ou, relation_type),
+            ).fetchone()
+        else:
+            raise NametagError(
+                "unrelate takes an edge uuid or subject, object and relation type"
+            )
+        if not edge:
+            raise NametagError("no such edge")
+        with self.conn:
+            self.conn.execute("PRAGMA secure_delete = ON")
+            self.conn.execute("DELETE FROM edges WHERE uuid = ?", (edge["uuid"],))
+            self._event("unrelated", {"edge": edge["uuid"]})
+        self._checkpoint_quietly()
+        return {"unrelated": True}
+
+    @_locked
+    def forget_note(self, note_uuid: str) -> dict:
+        """This note should never have been written — a secret, a wrong fact,
+        a confidence recorded in the wrong place. The journal already carries
+        notes only by uuid, so the text leaves no trace there."""
+        note = self.conn.execute(
+            "SELECT * FROM notes WHERE uuid = ?", (note_uuid,)
+        ).fetchone()
+        if not note:
+            raise NametagError("no such note")
+        with self.conn:
+            self.conn.execute("PRAGMA secure_delete = ON")
+            self.conn.execute("DELETE FROM notes WHERE uuid = ?", (note_uuid,))
+            self._event(
+                "note_forgotten", {"entity": note["nametag"], "note": note_uuid}
+            )
+        self._checkpoint_quietly()
+        return {"forgotten": True, "note": note_uuid}
+
+    def _checkpoint_quietly(self):
+        """Best-effort WAL truncation after a forgetting. Another open session
+        can hold the checkpoint back; the removal stands either way, and the
+        residue in the wal is a documented limitation, not a failure."""
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+
+    def _redact_in(self, value, needles: list[str]):
+        """Replace every occurrence of forgotten content in a journal payload,
+        recursively. The journal is append-only audit — but a forgetting that
+        leaves the person's name and handles in the log is not a forgetting,
+        so this is the one exception, and it is total within the payload."""
+        if isinstance(value, str):
+            for needle in needles:
+                if needle:
+                    value = value.replace(needle, "[forgotten]")
+            return value
+        if isinstance(value, dict):
+            return {k: self._redact_in(v, needles) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._redact_in(v, needles) for v in value]
+        return value
+
+    @_locked
+    def forget_entity(self, entity_uuid: str) -> dict:
+        """This person asked to be forgotten, or this row should never have
+        existed. Total within the collection: accounts, edges, notes and the
+        row itself go; other rows' reporter references to them clear while
+        keeping provenance honest; the journal keeps the acts but loses the
+        names and handles. uuid only — the one act with no way back accepts
+        no ambiguity about its target. self and owner are never forgettable:
+        a memory without its frame of reference is not a memory."""
+        row = self.conn.execute(
+            "SELECT * FROM nametags WHERE uuid = ?", (entity_uuid,)
+        ).fetchone()
+        if not row:
+            raise NametagError("no entity with that uuid")
+        if row["to_self"] in ("self", "owner"):
+            raise NametagError(
+                f"the {row['to_self']} row is the frame of reference itself"
+                " and cannot be forgotten"
+            )
+        # Collect everything that must leave the journal BEFORE deleting:
+        # every name the entity ever carried, every handle it ever used.
+        needles = set()
+        if row["name"]:
+            needles.add(row["name"])
+        for ev in self.conn.execute(
+            "SELECT payload FROM events WHERE type = 'named'"
+        ).fetchall():
+            try:
+                payload = json.loads(ev["payload"])
+            except (ValueError, TypeError):
+                continue
+            if payload.get("entity") == entity_uuid:
+                for key in ("name", "previous"):
+                    if payload.get(key):
+                        needles.add(payload[key])
+        for acc in self.conn.execute(
+            "SELECT platform_id FROM accounts WHERE nametag = ?", (entity_uuid,)
+        ).fetchall():
+            needles.add(acc["platform_id"])
+        with self.conn:
+            self.conn.execute("PRAGMA secure_delete = ON")
+            # Other rows' hearsay chains pointing here must not dangle; the
+            # provenance stays 'reported' — the source being forgotten does
+            # not retroactively un-report the claim.
+            for table in ("accounts", "edges", "nametags"):
+                self.conn.execute(
+                    f"UPDATE {table} SET reporter = NULL WHERE reporter = ?",
+                    (entity_uuid,),
+                )
+            self.conn.execute(
+                "DELETE FROM edges WHERE subject = ? OR object = ?",
+                (entity_uuid, entity_uuid),
+            )
+            self.conn.execute("DELETE FROM notes WHERE nametag = ?", (entity_uuid,))
+            self.conn.execute("DELETE FROM accounts WHERE nametag = ?", (entity_uuid,))
+            self.conn.execute("DELETE FROM nametags WHERE uuid = ?", (entity_uuid,))
+            # Redact the journal: acts and times survive, content does not.
+            needle_list = sorted(needles, key=len, reverse=True)
+            for ev in self.conn.execute("SELECT uuid, payload FROM events").fetchall():
+                if entity_uuid not in ev["payload"] and not any(
+                    n and n in ev["payload"] for n in needle_list
+                ):
+                    continue
+                try:
+                    payload = json.loads(ev["payload"])
+                except (ValueError, TypeError):
+                    continue
+                redacted = self._redact_in(payload, needle_list)
+                self.conn.execute(
+                    "UPDATE events SET payload = ? WHERE uuid = ?",
+                    (json.dumps(redacted), ev["uuid"]),
+                )
+            self._event("entity_forgotten", {"entity": entity_uuid})
+        self._checkpoint_quietly()
+        return {"forgotten": True, "entity": entity_uuid}

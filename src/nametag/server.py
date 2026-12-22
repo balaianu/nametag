@@ -14,6 +14,7 @@ import sys
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from nametag import __version__
 from nametag.store import NametagError, Store, default_db_path
@@ -224,6 +225,76 @@ def relate(
     return _call(
         get_store().relate, subject, object, relation_type, provenance, reporter
     )
+
+
+# ---------------------------------------------------------------------------
+# removal — destructive verbs, annotated so clients can gate them
+# ---------------------------------------------------------------------------
+
+_DESTRUCTIVE = ToolAnnotations(
+    destructiveHint=True, readOnlyHint=False, idempotentHint=False, openWorldHint=False
+)
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def unlink(
+    account_uuid: str | None = None,
+    platform: str | None = None,
+    platform_id: str | None = None,
+) -> dict:
+    """Remove an account link: this account is not them after all, or should
+    no longer be attached. Destructive and journaled. Address by account uuid
+    (recall exposes it — the only handle when the stored pair itself is
+    malformed) or by platform pair. Refuses to strand an unnamed entity by
+    removing its only account — that is a forgetting, use forget_entity."""
+    return _call(
+        get_store().unlink,
+        platform=platform,
+        platform_id=platform_id,
+        account_uuid=account_uuid,
+    )
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def unrelate(
+    edge_uuid: str | None = None,
+    subject: str | None = None,
+    object: str | None = None,
+    relation_type: str | None = None,
+) -> dict:
+    """Remove an edge: this relation does not hold, or never did. Destructive
+    and journaled. Edge uuid preferred (recall exposes it); the subject,
+    object and relation type triple resolves with the same canonicalization
+    as relate, so symmetric types match in either endpoint order."""
+    return _call(
+        get_store().unrelate,
+        edge_uuid=edge_uuid,
+        subject_ref=subject,
+        object_ref=object,
+        relation_type=relation_type,
+    )
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def forget_note(note_uuid: str) -> dict:
+    """Erase one note completely: it held a secret, a wrong fact, or a
+    confidence recorded in the wrong place. Destructive, journaled without
+    the text, and the storage layer is asked to overwrite the freed pages.
+    recall exposes note uuids."""
+    return _call(get_store().forget_note, note_uuid)
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def forget_entity(entity_uuid: str) -> dict:
+    """Forget a being entirely: they asked, or the row should never have
+    existed. Removes the entity, all its accounts, edges and notes; clears
+    reporter references other rows held to it; redacts its names and handles
+    from the journal while keeping the acts and times. The one act with no
+    way back — uuid only, never a name, so the target cannot be ambiguous.
+    self and owner cannot be forgotten. Honest limits: backups and sqlite
+    freelist residue in already-copied files are outside the collection's
+    reach."""
+    return _call(get_store().forget_entity, entity_uuid)
 
 
 def main():
