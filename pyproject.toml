@@ -16,10 +16,6 @@ classifiers = [
     "Topic :: Database",
 ]
 
-[project.urls]
-Repository = "https://github.com/balaianu/nametag"
-Issues = "https://github.com/balaianu/nametag/issues"
-
 dependencies = [
     "mcp>=2.0.0,<3.0.0",
 ]
@@ -29,6 +25,10 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.8.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/balaianu/nametag"
+Issues = "https://github.com/balaianu/nametag/issues"
 
 [project.scripts]
 nametag = "nametag.server:main"
