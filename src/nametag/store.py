@@ -761,7 +761,11 @@ class Store:
             self._event(
                 "named", {"entity": row["uuid"], "name": new_name, "previous": previous}
             )
-        return {"entity": row["uuid"], "name": new_name, "changed": True, "previous": previous}
+        out = {"entity": row["uuid"], "name": new_name, "changed": True, "previous": previous}
+        shared = self._same_name_uuids(new_name, exclude=row["uuid"])
+        if shared:
+            out["same_name"] = shared
+        return out
 
     @_locked
     def introduce(
@@ -907,12 +911,53 @@ class Store:
         # into two rows that can never be told apart and never be merged —
         # the worst outcome a social memory can produce by default. The
         # accountless-duplicate guard already guarantees this match is unique.
-        match = self.conn.execute(
+        matches = self.conn.execute(
             "SELECT n.* FROM nametags n"
             " WHERE n.name IS NOT NULL AND lower(n.name) = lower(?)"
             " AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.nametag = n.uuid)",
             (name,),
-        ).fetchone()
+        ).fetchall()
+        # The trust ladder for identity attachment. The frame of reference —
+        # self and owner — and the trusted circle — kin and familiar — never
+        # gain accounts through an introduction: 'asserted' is the default
+        # provenance and covers any stranger naming themselves, so attaching
+        # by name alone would hand identity capture to exactly the population
+        # it must protect. Those rows gain accounts only through an explicit
+        # link. Hearsay never moves identity either: 'reported' is a third
+        # party's claim, and attaching on it would let rumor glue an account
+        # to a being. Several accountless namesakes can never be told apart,
+        # so a multi-match is an error with candidates, never a silent pick.
+        # What remains is the feature's legitimate heart: a single stranger
+        # row, asserted or observed — reputation first, face later.
+        blocked = [
+            m for m in matches
+            if m["to_self"] in ("self", "owner", "kin", "familiar")
+        ]
+        total_named = self.conn.execute(
+            "SELECT COUNT(*) c FROM nametags"
+            " WHERE name IS NOT NULL AND lower(name) = lower(?)",
+            (name,),
+        ).fetchone()["c"]
+        # Even a single accountless stranger match is a guess when the name is
+        # shared with account-carrying rows: the introduction might belong to
+        # either. Attachment by name is safe only when the match is the one
+        # and only bearer of that name.
+        ambiguous = len(matches) == 1 and total_named > 1
+        if blocked or len(matches) > 1 or ambiguous or (matches and provenance == "reported"):
+            candidates = self.conn.execute(
+                "SELECT uuid, to_self FROM nametags"
+                " WHERE name IS NOT NULL AND lower(name) = lower(?)",
+                (name,),
+            ).fetchall()
+            listing = "; ".join(
+                f"{c['uuid']} ({c['to_self'] or 'stranger'})" for c in candidates
+            )
+            raise NametagError(
+                f"'{name}' must not gain an account by name here — "
+                f"candidates: {listing}. If this IS the same being, use link "
+                f"with the uuid; if not, introduce under a distinguishable name."
+            )
+        match = matches[0] if matches else None
         if match:
             entity_uuid = match["uuid"]
             new_kind = match["kind"] if match["kind"] != "unknown" else kind
@@ -977,7 +1022,23 @@ class Store:
         ).fetchone()
         out = self._compact(row)
         out["upgraded"] = False
+        shared = self._same_name_uuids(name, exclude=entity_uuid)
+        if shared:
+            out["same_name"] = shared
         return out
+
+    def _same_name_uuids(self, name: str, exclude: str) -> list[str]:
+        """Uuids of other entities sharing this display name, for honest
+        reporting. Shared names are legitimate — two people can be called the
+        same — but hiding the collision would be the silent fork's twin."""
+        return [
+            r["uuid"]
+            for r in self.conn.execute(
+                "SELECT uuid FROM nametags WHERE uuid != ?"
+                " AND name IS NOT NULL AND lower(name) = lower(?)",
+                (exclude, name),
+            )
+        ]
 
     @_locked
     def link(

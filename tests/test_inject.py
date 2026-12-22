@@ -78,8 +78,8 @@ def test_named_self_and_owner_render(db):
     store.name("owner", "Testowner")
     store.close()
     out = render_context(db)
-    assert "You are Testbeing (self, agent)." in out
-    assert "Your owner is Testowner (human)." in out
+    assert 'You are "Testbeing" (self, agent).' in out
+    assert 'Your owner is "Testowner" (human).' in out
 
 
 def test_census_orders_kin_first_then_familiar(db):
@@ -91,16 +91,17 @@ def test_census_orders_kin_first_then_familiar(db):
     store.graduate(alpha["uuid"], "kin")
     store.close()
     out = render_context(db)
-    assert "Alpha (kin), Zeta (familiar)" in out
+    assert '"Alpha" (kin), "Zeta" (familiar)' in out
 
 
 def test_census_overflow_degrades_to_count(db):
     store = make_collection(db)
     for i in range(10):
-        store.introduce("telegram", f"h{i}", f"Human{i:02d}", "human")
+        ent = store.introduce("telegram", f"h{i}", f"Human{i:02d}", "human")
+        store.graduate(ent["uuid"], "kin")
     store.close()
     out = render_context(db)
-    assert "and 2 more" in out
+    assert "and 2 more of the circle" in out
     assert "10 acquaintances" in out
 
 
@@ -110,7 +111,8 @@ def test_unnamed_observed_counted_not_listed(db):
     store.introduce("telegram", "named1", "Named", "human")
     store.close()
     out = render_context(db)
-    assert "Named" in out
+    assert '"Named"' not in out  # stranger names never render
+    assert "1 named stranger" in out
     assert "plus 1 observed but unnamed" in out
     assert "2 acquaintances" in out
 
@@ -174,7 +176,7 @@ def test_module_emits_hookspecific_output_shape(db):
     payload = json.loads(proc.stdout)
     hook = payload["hookSpecificOutput"]
     assert hook["hookEventName"] == "SessionStart"
-    assert "You are Testbeing" in hook["additionalContext"]
+    assert 'You are "Testbeing"' in hook["additionalContext"]
 
 
 def test_module_echoes_event_name(db):
