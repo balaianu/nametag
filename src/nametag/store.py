@@ -335,8 +335,9 @@ class Store:
         # inside it rolls the world back to before the open, so no later open
         # ever sees half a migration and mistakes it for done.
         self.conn.executescript(SCHEMA)
-        if self._migration_writes_pending() and self._preexisting:
-            self._migration_backup()
+        pending = self._migration_writes_pending()
+        if pending and self._preexisting:
+            self._migration_backup(pending)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._migrate()
@@ -351,17 +352,22 @@ class Store:
         if os.name != "nt" and self.db_path.exists():
             os.chmod(self.db_path, 0o600)
 
-    MAX_MIGRATION_BACKUPS = 3
-
-    def _migration_backup(self):
+    def _migration_backup(self, kind: str):
         """One owner-only copy beside the database, taken before the
-        migration transaction opens. Rotates: an outdated server can keep
-        writing mixed case, making every open produce work, and every agent
-        session is an open — without a cap the copies fill the disk. The
-        oldest copies we created are the least useful, so they are the ones
-        that go."""
+        migration transaction opens. Two classes, because the stakes differ:
+        schema copies are the only pre-migration state in existence and are
+        never deleted or rotated — schema changes happen once per version
+        upgrade, so they cannot fill a disk. Case-fix copies guard against a
+        cosmetic rewrite, so one — the earliest, holding the least-rewritten
+        data — is enough. The naming prefix is deliberately unusual and the
+        stamp format exact: nothing here ever matches a file the owner made
+        themselves, because deleting user files is worse than no backup."""
+        if kind == "casefix":
+            existing = list(self.db_path.parent.glob(f"{self.db_path.name}.pre-casefix-*"))
+            if existing:
+                return
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        dest = self.db_path.with_name(f"{self.db_path.name}.backup-{stamp}")
+        dest = self.db_path.with_name(f"{self.db_path.name}.pre-{kind}-{stamp}")
         target = sqlite3.connect(str(dest))
         try:
             self.conn.backup(target)
@@ -369,39 +375,39 @@ class Store:
             target.close()
         if os.name != "nt":
             os.chmod(dest, 0o600)
-        copies = sorted(self.db_path.parent.glob(f"{self.db_path.name}.backup-*"))
-        for old_copy in copies[:-self.MAX_MIGRATION_BACKUPS]:
-            try:
-                old_copy.unlink()
-            except OSError:
-                pass
 
     def migration_backups_visible(self) -> list[str]:
         """Paths of migration backup copies next to this collection. Surfaced
         because they predate any forgetting: their content is frozen at
         migration time, and the owner deciding what happens to them must be
         able to find them."""
-        return [
-            str(p)
-            for p in sorted(self.db_path.parent.glob(f"{self.db_path.name}.backup-*"))
-        ]
+        out = []
+        for kind in ("migration", "casefix"):
+            out.extend(
+                str(p)
+                for p in sorted(self.db_path.parent.glob(f"{self.db_path.name}.pre-{kind}-*"))
+            )
+        return out
 
-    def _migration_writes_pending(self) -> bool:
+    def _migration_writes_pending(self) -> str | None:
         """Read-only detection of migration work, run before the transaction
-        opens. Counts only work that changes rows — column additions,
-        backfills, case fixes and merges. A cross-entity collision that can
-        only be journaled once and otherwise left in place is not enough:
-        backing up for it at every open would fill the disk for no gain."""
+        opens. Returns the class of work — 'migration' for schema changes,
+        'casefix' for case repairs — or None when nothing will change. Counts
+        only work that changes rows: a cross-entity collision that can only
+        be journaled once and otherwise left in place is not enough, because
+        backing up for it at every open would fill the disk for no gain.
+        Schema work dominates: one copy before it covers everything the
+        transaction will touch, case repairs included."""
         acct_cols = {
             row[1] for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
         }
         if "reporter" not in acct_cols:
-            return True
+            return "migration"
         nt_cols = {
             row[1] for row in self.conn.execute("PRAGMA table_info(nametags)").fetchall()
         }
         if "provenance" not in nt_cols:
-            return True
+            return "migration"
         for acc in self.conn.execute(
             "SELECT uuid, nametag, platform, platform_id FROM accounts"
             " WHERE platform != lower(platform)"
@@ -414,8 +420,8 @@ class Store:
             # Lone mixed-case rows lowercase; groups inside one entity merge.
             # Both are writes. Only cross-entity forks are not.
             if len(siblings) <= 1 or len({s["nametag"] for s in siblings}) == 1:
-                return True
-        return False
+                return "casefix"
+        return None
 
     def _alter_add(self, table: str, column_def: str):
         """ALTER TABLE ADD COLUMN tolerant of a concurrent first-open running
@@ -723,6 +729,10 @@ class Store:
     @_locked
     def recall(self, ref: str, notes_offset: int = 0) -> dict:
         """The full tag: everything known about one entity."""
+        if notes_offset < 0:
+            raise NametagError(
+                "notes_offset counts forward from the newest — negative is meaningless"
+            )
         row = self._find(ref)
         out = self._compact(row)
         out["bio"] = row["bio"]

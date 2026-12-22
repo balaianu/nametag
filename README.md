@@ -50,27 +50,30 @@ It is not a permissions system, not an ACL, not a dossier service. It is the age
 
 ## What a session looks like
 
-The agent meets a handle, the reputation arrives, the tag fills in — real output, abbreviated:
+The agent meets a handle, the reputation arrives, the tag fills in — output pasted from an actual run, abbreviated:
 
 ```
-observe("github", "andra-dev")            → {"created": true}
+observe("github", "andra-dev")   →
+{"uuid": "654f53fa-…", "kind": "unknown", "relation": "stranger", "created": true}
 ```
 
 ```
-introduce("Andra", "human", platform="github", platform_id="andra-dev")
-    → {"uuid": "22e1de0c-…", "upgraded": true}
+introduce("Andra", "human", platform="github", platform_id="andra-dev")   →
+{"uuid": "654f53fa-…", "kind": "human", "name": "Andra", "upgraded": true}
 ```
 
-The blank tag upgrades in place — no fork. Notes and graduation accumulate; then, any later session:
+Same uuid — the blank tag upgrades in place, no fork. Notes and graduation accumulate; then, in any later session:
 
 ```
-recall("andra-dev")  →
+recall("Andra")   →
 {
-  "name": "Andra",
-  "relation": "familiar",
+  "uuid": "654f53fa-…",
   "kind": "human",
-  "accounts": [{"platform": "github", "platform_id": "andra-dev"}],
-  "notes": [{"text": "Maintains the build tooling; answers fast…"}]
+  "relation": "familiar",
+  "name": "Andra",
+  "accounts": [{"platform": "github", "platform_id": "andra-dev", "provenance": "observed"}],
+  "notes": [{"text": "Maintains the build tooling; answers fast, reviews carefully."}],
+  "notes_total": 1
 }
 ```
 
@@ -165,7 +168,7 @@ For hook systems that invoke shell scripts, `hooks/nametag-session-start.sh` is 
 
 **Removal** — `unlink` (this account is not them), `unrelate` (this relation does not hold), `forget_note` (this should never have been written), `forget_entity` (this person asked to be forgotten — total within the collection). All four are journaled without the removed content, annotated destructive so clients can gate them, and `forget_entity` accepts a uuid only, because the one act with no way back admits no ambiguity. Honest limits: notes on *other* entities that mention the person stay (they are those entities' own history), and backups or already-copied files are outside the collection's reach. sqlite overwrites freed pages (`secure_delete`) and forgettings end in a best-effort truncating checkpoint, but residue in files copied before the forgetting is physics, not a bug.
 
-One backup deserves naming: migrations copy the database beside itself before the first migration write, as `nametag.db.backup-<timestamp>` next to the collection (rotated, never more than three). Those copies are frozen before any forgetting that happens after them — if you forget someone and want the forgetting total, `forget_entity` returns the backup paths it can see, and deleting those copies is your call to make, not the collection's.
+One backup deserves naming: migrations copy the database beside itself before the first migration write, as `nametag.db.pre-migration-<timestamp>` next to the collection. Schema copies are never rotated or deleted by the tooling — they are the only pre-migration state in existence — and case repairs keep at most one `.pre-casefix-<timestamp>` copy. The unusual prefix is deliberate: nothing the tooling writes or deletes ever matches a backup file you named yourself. These copies are frozen before any forgetting that happens after them — if you forget someone and want the forgetting total, `forget_entity` returns the backup paths it can see, and deleting those copies is your call to make, not the collection's.
 
 ### The trust ladder for identity attachment
 

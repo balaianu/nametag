@@ -80,7 +80,7 @@ def test_migration_backup_created(tmp_path):
     conn.commit()
     conn.close()
     s = Store(db)
-    backups = list(tmp_path.glob("b.db.backup-*"))
+    backups = list(tmp_path.glob("b.db.pre-migration-*"))
     assert backups, "pre-migration backup must exist"
     assert backups[0].stat().st_mode & 0o777 == 0o600
     s.close()

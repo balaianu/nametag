@@ -13,6 +13,7 @@ import os
 import sqlite3
 import sys
 from typing import Literal
+from urllib.parse import quote
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -97,7 +98,10 @@ def recall(entity: str, notes_offset: int = 0) -> dict:
     accounts, all edges in both directions, sighting timestamps. Use this when
     you are about to interact with someone and want everything you know, or
     when deciding whether your stance toward them has changed. Accepts a uuid
-    or exact display name."""
+    or exact display name. Long histories page: notes cap by count and total
+    size, and when notes_truncated is true, call again with notes_offset set
+    to the returned notes_next_offset to reach older notes — nothing in the
+    collection is unreachable."""
     return _call(get_store().recall, entity, notes_offset=notes_offset)
 
 
@@ -207,14 +211,16 @@ def introduce(
     hearsay with no named source is a claim with its chain of custody cut.
     kind must be one of: human, agent, bot, service, unknown.
 
-    Trust rules that protect identity: a face-match on the account token
-    attaches this introduction to an existing row ONLY when exactly one
-    stranger holds it and nothing contradicts the merge — self, owner, kin
-    and familiar rows never absorb an account by name or by accident, and
-    'reported' hearsay never moves identity at all. When several rows could
-    match, the call fails with the candidate list instead of guessing: a
-    wrong attach is far worse than a delayed one, because recall answers
-    'this IS them' from what is written here."""
+    Trust rules that protect identity. When the name you give exactly
+    matches an existing entity that has NO accounts yet — a reputation
+    waiting for a face — the account you carry attaches to that row instead
+    of forking a duplicate, but only when exactly one such row exists, it is
+    a stranger, and your provenance is asserted or observed: self, owner,
+    kin and familiar never gain accounts through introduce, and 'reported'
+    hearsay never moves identity at all. When several rows could match, the
+    call fails naming the candidates instead of guessing: a wrong attach is
+    far worse than a delayed one, because recall answers 'this IS them'
+    from what is written here."""
     return _call(
         get_store().introduce, platform, platform_id, entity_name, kind, provenance, reporter
     )
@@ -374,20 +380,34 @@ def doctor() -> int:
 
     exists = db.exists()
     if not exists:
-        print("  ok    collection not created yet — that is normal before first use")
+        print("  ok  collection not created yet — that is normal before first use")
         print("the server creates it the first time the agent uses the memory")
         return 0 if failures == 0 else 1
 
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
     except Exception as e:
         check(False, "collection opens read-only", str(e))
         print("restore from a backup or move the file aside to start fresh")
         return 1
 
-    row = conn.execute("PRAGMA integrity_check").fetchone()
+    # sqlite connects lazily: a corrupt file reports nothing here and
+    # explodes at the first real read. Everything the checkup does with the
+    # connection therefore lives inside one boundary, because a corrupt
+    # collection is operational truth to report — never a traceback.
+    try:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+    except Exception as e:
+        check(False, "collection readable", str(e))
+        print("restore from a backup or move the file aside to start fresh")
+        conn.close()
+        return 1
     check(row[0] == "ok", "sqlite integrity", row[0])
+    if row[0] != "ok":
+        print("restore from a backup or move the file aside to start fresh")
+        conn.close()
+        return 1
 
     accts_cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
     nt_cols = {r[1] for r in conn.execute("PRAGMA table_info(nametags)")}
@@ -401,7 +421,7 @@ def doctor() -> int:
         # The remaining checks inspect the live shape of the data and would
         # report against a schema that is about to change. Honest doctoring
         # stops here and asks for one real use first.
-        print("run any nametag command once, then doctor again for the full checkup")
+        print("start the server once — or open one agent session — then doctor again")
         conn.close()
         return 1
 
@@ -482,10 +502,13 @@ def doctor() -> int:
                 env={**os.environ, "NAMETAG_DB": str(db)},
             )
             out = proc.stdout.strip()
+            # '{}' is the injector's silent-failure output — valid JSON, a
+            # zero exit code, and a session that learns nothing. When the
+            # collection exists, the injection must carry the identity.
             check(
-                proc.returncode == 0 and bool(out),
+                proc.returncode == 0 and "You are" in out,
                 "hook injection renders",
-                (proc.stderr.strip() or "no output")[:200],
+                (proc.stderr.strip() or "no identity text — silent failure")[:200],
             )
             if proc.returncode == 0 and out:
                 first = out.splitlines()[0] if out.splitlines() else ""

@@ -78,7 +78,7 @@ def test_interrupted_migration_retries_next_open(tmp_path, monkeypatch):
 def test_no_backup_for_brand_new_database(tmp_path):
     path = tmp_path / "fresh.db"
     Store(path).close()
-    assert not list(tmp_path.glob("fresh.db.backup-*"))
+    assert not list(tmp_path.glob("fresh.db.pre-*"))
 
 
 def test_pure_collision_does_not_backup_every_open(tmp_path):
@@ -98,8 +98,11 @@ def test_pure_collision_does_not_backup_every_open(tmp_path):
     conn.close()
     for _ in range(3):
         Store(db).close()
-    backups = list(tmp_path.glob("c.db.backup-*"))
-    assert len(backups) <= 1, f"pure collision must not re-backup: {backups}"
+    # the first open schema-migrates and backs up once — that copy is the
+    # point of the design. What a pure collision must never do is trigger
+    # casefix copies: the fork cannot be repaired by rewriting rows.
+    assert not list(tmp_path.glob("c.db.pre-casefix-*"))
+    assert len(list(tmp_path.glob("c.db.pre-migration-*"))) == 1
 
 
 def test_forgetting_redacts_provenance_strengthened_subject(store):
@@ -163,11 +166,11 @@ def test_graduate_to_stranger_over_mcp(store):
 
 def test_forget_entity_returns_backup_paths(store, tmp_path):
     # seed a backup file next to the collection
-    backup = tmp_path / "test.db.backup-20250101-000000"
+    backup = tmp_path / "test.db.pre-migration-20250101-000000"
     backup.write_bytes(b"x")
     ent = store.introduce("github", "v-gh", "Vesna", "human")
     out = store.forget_entity(ent["uuid"])
-    assert any("backup" in p for p in out.get("backup_files", []))
+    assert any("pre-migration" in p for p in out.get("backup_files", []))
 
 
 def test_recall_caps_total_note_bytes(store):
@@ -208,3 +211,73 @@ def test_read_tools_annotated_read_only():
     for verb in ("resolve", "recall", "lookup", "events", "list_entities"):
         ann = by_name[verb].annotations
         assert ann is not None and ann.read_only_hint is True, verb
+
+
+def _v1_with_mixed_case(db):
+    """A v0.3.2 database holding one lone mixed-case account."""
+    import sqlite3 as sq
+    conn = sq.connect(str(db))
+    conn.execute("CREATE TABLE nametags (uuid TEXT PRIMARY KEY, kind TEXT, to_self TEXT,"
+                 " name TEXT, bio TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE accounts (uuid TEXT PRIMARY KEY, nametag TEXT, platform TEXT,"
+                 " platform_id TEXT, provenance TEXT, first_seen TEXT, last_seen TEXT)")
+    conn.execute("CREATE TABLE events (uuid TEXT, type TEXT, payload TEXT, created_at TEXT)")
+    conn.execute("INSERT INTO nametags VALUES ('e1','human',NULL,'Aster',NULL,'2025-01-01')")
+    conn.execute("INSERT INTO accounts VALUES"
+                 " ('a1','e1','GitHub','x','observed','2025-01-01','2025-01-01')")
+    conn.commit()
+    conn.close()
+
+
+def test_rotation_never_touches_user_named_files(tmp_path):
+    # G1: files the owner made themselves sit beside the collection under
+    # similar names — no migration behavior may ever delete them
+    db = tmp_path / "n.db"
+    _v1_with_mixed_case(db)
+    for user_file in ("n.db.backup-2025-my-own", "n.db.backup-before-trip",
+                      "n.db.backup-mine", "n.db.pre-migration-notes.txt"):
+        (tmp_path / user_file).write_bytes(b"mine")
+    for _ in range(4):
+        Store(db).close()
+    for user_file in ("n.db.backup-2025-my-own", "n.db.backup-before-trip",
+                      "n.db.backup-mine", "n.db.pre-migration-notes.txt"):
+        assert (tmp_path / user_file).read_bytes() == b"mine", user_file
+
+
+def test_schema_backup_survives_later_casefix_opens(tmp_path):
+    # G1: the original-upgrade copy is the only pre-migration state in
+    # existence — later case-fixups must not evict or replace it
+    db = tmp_path / "n.db"
+    _v1_with_mixed_case(db)
+    Store(db).close()  # schema migration: backup taken
+    schema_copies = list(tmp_path.glob("n.db.pre-migration-*"))
+    assert len(schema_copies) == 1
+    # an outdated server writes mixed case again, repeatedly
+    import sqlite3 as sq
+    for i in range(4):
+        conn = sq.connect(str(db))
+        conn.execute("INSERT INTO accounts VALUES (?, 'e1', 'GitHub', ?, 'observed',"
+                     " NULL, '2025-01-01', '2025-01-01')", (f"ax{i}", f"handle{i}"))
+        conn.commit()
+        conn.close()
+        Store(db).close()  # each open fixes the case again
+    assert list(tmp_path.glob("n.db.pre-migration-*")) == schema_copies
+    casefix = list(tmp_path.glob("n.db.pre-casefix-*"))
+    assert len(casefix) <= 1, f"at most one casefix copy: {casefix}"
+
+
+def test_doctor_corrupt_database_no_traceback(tmp_path):
+    # G2: a corrupt collection is operational truth, not a traceback
+    import subprocess
+    import sys
+    db = tmp_path / "corrupt.db"
+    db.write_bytes(b"this is not sqlite at all, just noise" * 100)
+    import os
+    env = dict(os.environ, NAMETAG_DB=str(db))
+    proc = subprocess.run(
+        [sys.executable, "-m", "nametag.server", "doctor"],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "Traceback" not in proc.stdout
