@@ -314,7 +314,11 @@ class Store:
         EXISTS never alters what is already there, so columns added after a
         database was born arrive through explicit migration. v1 additions:
         accounts.reporter — hearsay must name its source for accounts exactly
-        as it always has for edges."""
+        as it always has for edges. v2: provenance and reporter on nametags —
+        an accountless entity is still a claim, and a claim without its chain
+        of custody reads as fact. Backfilled from the introduced event where
+        one exists; entities with no introducing event stay null, which recall
+        honestly shows as unknown."""
         cols = {
             row[1]
             for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
@@ -323,6 +327,37 @@ class Store:
             self.conn.execute(
                 "ALTER TABLE accounts ADD COLUMN reporter TEXT REFERENCES nametags(uuid)"
             )
+        ncols = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info(nametags)").fetchall()
+        }
+        if "provenance" not in ncols:
+            self.conn.execute("ALTER TABLE nametags ADD COLUMN provenance TEXT")
+            self.conn.execute(
+                "ALTER TABLE nametags ADD COLUMN reporter TEXT REFERENCES nametags(uuid)"
+            )
+            for ev in self.conn.execute(
+                "SELECT payload FROM events WHERE type = 'introduced' ORDER BY created_at, rowid"
+            ).fetchall():
+                try:
+                    payload = json.loads(ev["payload"])
+                except (ValueError, TypeError):
+                    continue
+                entity = payload.get("entity")
+                prov = payload.get("provenance")
+                if entity and prov in PROVENANCES:
+                    reporter = payload.get("reporter")
+                    if reporter is not None:
+                        exists = self.conn.execute(
+                            "SELECT 1 FROM nametags WHERE uuid = ?", (reporter,)
+                        ).fetchone()
+                        if not exists:
+                            reporter = None
+                    self.conn.execute(
+                        "UPDATE nametags SET provenance = ?, reporter = ?"
+                        " WHERE uuid = ? AND provenance IS NULL",
+                        (prov, reporter, entity),
+                    )
 
     def close(self):
         self.conn.close()
@@ -444,11 +479,18 @@ class Store:
         out = self._compact(row)
         out["bio"] = row["bio"]
         out["created_at"] = row["created_at"]
+        # The entity's own chain of custody: how it entered the collection.
+        # null means the knowledge predates provenance tracking or came
+        # through observation too early to say — shown honestly as unknown.
+        out["provenance"] = row["provenance"]
+        out["reporter"] = row["reporter"]
         out["accounts"] = [
             {
+                "uuid": a["uuid"],
                 "platform": a["platform"],
                 "platform_id": a["platform_id"],
                 "provenance": a["provenance"],
+                "reporter": a["reporter"],
                 "first_seen": a["first_seen"],
                 "last_seen": a["last_seen"],
             }
@@ -457,7 +499,7 @@ class Store:
             )
         ]
         out["notes"] = [
-            {"text": n["text"], "created_at": n["created_at"]}
+            {"uuid": n["uuid"], "text": n["text"], "created_at": n["created_at"]}
             for n in self.conn.execute(
                 "SELECT * FROM notes WHERE nametag = ? ORDER BY created_at", (row["uuid"],)
             )
@@ -479,10 +521,12 @@ class Store:
                 direction = "incoming"
             edges.append(
                 {
+                    "uuid": e["uuid"],
                     "type": e["type"],
                     "direction": direction,
                     "other": {"uuid": other["uuid"], "name": other["name"], "kind": other["kind"]},
                     "provenance": e["provenance"],
+                    "reporter": e["reporter"],
                     "first_seen": e["first_seen"],
                     "last_seen": e["last_seen"],
                 }
@@ -643,6 +687,55 @@ class Store:
             raise NametagError("provenance=reported requires a reporter")
         return None
 
+    def _strengthen(self, table: str, row_uuid: str, entity_uuid: str,
+                    provenance: str, reporter_uuid: str | None, now: str) -> str | None:
+        """Raise provenance when stronger evidence arrives; never lower it.
+
+        Returns the old provenance when a strengthening happened (caller
+        journals), None otherwise. Once a claim outgrows hearsay the reporter
+        clears: witnessed or asserted truth no longer stands on who said it.
+        The entity's own provenance follows the strongest evidence about it.
+        """
+        row = self.conn.execute(
+            f"SELECT provenance FROM {table} WHERE uuid = ?", (row_uuid,)
+        ).fetchone()
+        old_prov = row["provenance"]
+        if PROVENANCE_STRENGTH[provenance] <= PROVENANCE_STRENGTH[old_prov]:
+            return None
+        new_reporter = reporter_uuid if provenance == "reported" else None
+        self.conn.execute(
+            f"UPDATE {table} SET provenance = ?, reporter = ? WHERE uuid = ?",
+            (provenance, new_reporter, row_uuid),
+        )
+        ent = (
+            self.conn.execute(
+                "SELECT provenance FROM nametags WHERE uuid = ?", (entity_uuid,)
+            ).fetchone()
+            if entity_uuid is not None
+            else None
+        )
+        if ent and (
+            ent["provenance"] is None
+            or PROVENANCE_STRENGTH[provenance] > PROVENANCE_STRENGTH[ent["provenance"]]
+        ):
+            self.conn.execute(
+                "UPDATE nametags SET provenance = ?, reporter = ? WHERE uuid = ?",
+                (provenance, new_reporter, entity_uuid),
+            )
+        return old_prov
+
+    def _journal_strengthened(self, entity_uuid: str, subject: str,
+                              from_prov: str, to_prov: str):
+        self._event(
+            "provenance_strengthened",
+            {
+                "entity": entity_uuid,
+                "subject": subject,
+                "from": from_prov,
+                "to": to_prov,
+            },
+        )
+
     @_locked
     def observe(
         self,
@@ -680,6 +773,15 @@ class Store:
                 self.conn.execute(
                     "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
                 )
+                # Witnessing is the strongest evidence there is: any account
+                # seen first-hand outgrows hearsay and assertion alike.
+                old_prov = self._strengthen(
+                    "accounts", acc["uuid"], acc["nametag"], "observed", None, now
+                )
+                if old_prov is not None:
+                    self._journal_strengthened(
+                        acc["nametag"], f"{platform}/{platform_id}", old_prov, "observed"
+                    )
                 if kind_filled is not None:
                     self.conn.execute(
                         "UPDATE nametags SET kind = ? WHERE uuid = ?",
@@ -704,8 +806,8 @@ class Store:
         entity_uuid = _uuid()
         with self.conn:
             self.conn.execute(
-                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-                " VALUES (?, ?, NULL, NULL, NULL, ?)",
+                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at,"
+                " provenance, reporter) VALUES (?, ?, NULL, NULL, NULL, ?, 'observed', NULL)",
                 (entity_uuid, kind or "unknown", now),
             )
             self.conn.execute(
@@ -826,9 +928,9 @@ class Store:
             entity_uuid = _uuid()
             with self.conn:
                 self.conn.execute(
-                    "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-                    " VALUES (?, ?, NULL, ?, NULL, ?)",
-                    (entity_uuid, kind, name, now),
+                    "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at,"
+                    " provenance, reporter) VALUES (?, ?, NULL, ?, NULL, ?, ?, ?)",
+                    (entity_uuid, kind, name, now, provenance, reporter_uuid),
                 )
                 self._event(
                     "introduced",
@@ -880,6 +982,18 @@ class Store:
                     " WHERE uuid = ?",
                     (now, new_prov, new_reporter, acc["uuid"]),
                 )
+                if new_prov != old_prov:
+                    ent_row = self.conn.execute(
+                        "SELECT provenance FROM nametags WHERE uuid = ?", (entity_uuid,)
+                    ).fetchone()
+                    if ent_row["provenance"] is None or (
+                        PROVENANCE_STRENGTH[new_prov]
+                        > PROVENANCE_STRENGTH[ent_row["provenance"]]
+                    ):
+                        self.conn.execute(
+                            "UPDATE nametags SET provenance = ?, reporter = ? WHERE uuid = ?",
+                            (new_prov, new_reporter, entity_uuid),
+                        )
                 # The journal records what storage kept, not what the input
                 # claimed — an event that reports rejected values is not an
                 # audit trail, it is a fabrication. Rejected inputs are kept
@@ -997,9 +1111,9 @@ class Store:
         entity_uuid = _uuid()
         with self.conn:
             self.conn.execute(
-                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at)"
-                " VALUES (?, ?, NULL, ?, NULL, ?)",
-                (entity_uuid, kind, name, now),
+                "INSERT INTO nametags (uuid, kind, to_self, name, bio, created_at,"
+                " provenance, reporter) VALUES (?, ?, NULL, ?, NULL, ?, ?, ?)",
+                (entity_uuid, kind, name, now, provenance, reporter_uuid),
             )
             self.conn.execute(
                 "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
@@ -1071,6 +1185,13 @@ class Store:
                     self.conn.execute(
                         "UPDATE accounts SET last_seen = ? WHERE uuid = ?", (now, acc["uuid"])
                     )
+                    old_prov = self._strengthen(
+                        "accounts", acc["uuid"], row["uuid"], provenance, reporter_uuid, now
+                    )
+                    if old_prov is not None:
+                        self._journal_strengthened(
+                            row["uuid"], f"{platform}/{platform_id}", old_prov, provenance
+                        )
                 return {"entity": row["uuid"], "linked": False, "already_known": True}
             raise NametagError(
                 f"conflict: {platform}/{platform_id} is already linked to a different"
@@ -1181,6 +1302,13 @@ class Store:
                 self.conn.execute(
                     "UPDATE edges SET last_seen = ? WHERE uuid = ?", (now, edge["uuid"])
                 )
+                old_prov = self._strengthen(
+                    "edges", edge["uuid"], None, provenance, reporter_uuid, now
+                )
+                if old_prov is not None:
+                    self._journal_strengthened(
+                        su, f"{type_} edge", old_prov, provenance
+                    )
             return {"edge": edge["uuid"], "created": False}
         edge_uuid = _uuid()
         with self.conn:
