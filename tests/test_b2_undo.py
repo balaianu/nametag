@@ -25,8 +25,8 @@ def _setup(store):
 # --- unlink ---
 
 def test_unlink_removes_account(store):
-    uuid = _setup(store)
-    store.link(uuid, "telegram", "v-tg")
+    ent = _setup(store)
+    store.link(ent, "telegram", "v-tg")
     out = store.unlink("telegram", "v-tg")
     assert out["unlinked"] is True
     assert store.resolve("telegram", "v-tg") is None
@@ -42,7 +42,6 @@ def test_unlink_by_account_uuid(store):
 
 def test_unlink_refuses_orphaning_unnamed(store):
     store.observe("irc", "anon-1")
-    ent = store.resolve("irc", "anon-1")
     with pytest.raises(NametagError, match="forget_entity"):
         store.unlink("irc", "anon-1")
     # nothing removed
@@ -57,7 +56,7 @@ def test_unlink_allows_last_account_when_named(store):
 
 
 def test_unlink_journals_without_content(store):
-    uuid = _setup(store)
+    _setup(store)
     store.unlink("github", "v-gh")
     evts = store.events(type_="unlinked")
     assert len(evts) == 1
@@ -91,7 +90,7 @@ def test_forget_note_removes_text(store):
 # --- forget_entity ---
 
 def test_forget_entity_requires_uuid(store):
-    uuid = _setup(store)
+    _setup(store)
     with pytest.raises(NametagError):
         store.forget_entity("Vesna")  # names are not accepted — no way back
 

@@ -78,7 +78,7 @@ def test_embedded_quotes_neutralized(db):
     # embedded double quotes must not break out of the quoting
     assert 'She said "hi"' not in out or out.count('"She said "hi""') > 0
     # practical check: the raw escape sequence of an unquoted render is absent
-    lines = [l for l in out.splitlines() if "She said" in l]
+    lines = [ln for ln in out.splitlines() if "She said" in ln]
     for line in lines:
         idx = line.find("She said")
         assert line[idx - 1] == '"', f"name not quoted in: {line}"

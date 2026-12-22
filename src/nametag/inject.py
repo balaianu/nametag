@@ -54,14 +54,16 @@ def safe_name(value: str) -> str:
     existed — or written by anything else — may still carry them, and this
     output lands inside an agent's instructions. Names render single-line,
     printable-only, length-capped."""
-    # Double quotes are stripped outright: names render inside quotation
-    # marks, and an embedded quote would close them early — reopening the
-    # injection surface the quoting exists to narrow.
+    # Quotation marks are stripped outright — the typewriter quote and its
+    # typographic lookalikes alike: names render inside quotation marks, and
+    # anything that reads as a closing quote reopens the injection surface
+    # the quoting exists to narrow.
+    quote_like = '"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u2018\u2019\u201a\u201b'
     cleaned = "".join(
         " " if ch in "\n\r\t" else ch
         for ch in value
         if (not unicodedata.category(ch).startswith("C") or ch in "\n\r\t")
-        and ch != '"'
+        and ch not in quote_like
     )
     cleaned = " ".join(cleaned.split())
     return cleaned[:60]
@@ -165,7 +167,8 @@ def render_context(db: Path) -> str | None:
             if overflow > 0:
                 census_line += f", and {overflow} more of the circle"
             if stranger_named:
-                census_line += f"; plus {stranger_named} named stranger{'s' if stranger_named != 1 else ''}"
+                plural = "s" if stranger_named != 1 else ""
+                census_line += f"; plus {stranger_named} named stranger{plural}"
         else:
             census_line += (
                 f"{stranger_named} named stranger{'s' if stranger_named != 1 else ''}"

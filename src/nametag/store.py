@@ -99,12 +99,26 @@ def _validated_name(value: str) -> str:
 
 
 def _validated_id(value: str, what: str) -> str:
-    cleaned = _strip_controls(value)
+    # Whitespace is never meaningful in an account token, only a typo — but
+    # case IS meaningful in platform ids on some platforms, so folding stops
+    # at trimming here. Platforms are brands and case carries no meaning in
+    # them at all; they lowercase through their own helper below.
+    cleaned = _strip_controls(value).strip()
     if not cleaned:
         raise NametagError(f"{what} cannot be empty")
     if len(cleaned) > MAX_ID_LEN:
         raise NametagError(f"{what} exceeds the {MAX_ID_LEN}-character cap")
     return cleaned
+
+
+def _validated_platform(value: str) -> str:
+    return _validated_id(value, "platform").lower()
+
+
+def _norm_platform_read(value: str) -> str:
+    """Read-path normalization mirrors write-path validation exactly — a
+    lookup that normalizes differently than the write is a fork machine."""
+    return value.strip().lower()
 
 
 def _validated_note_text(value: str) -> str:
@@ -274,6 +288,10 @@ class Store:
         # the connect timeout because pragma ordering is explicit.
         self.conn.execute("PRAGMA busy_timeout = 10000")
         self.conn.execute("PRAGMA foreign_keys = ON")
+        # Overwrite deleted content rather than leave it in free pages —
+        # forgetting and renaming both deserve it, so the pragma belongs at
+        # open, not inside individual verbs.
+        self.conn.execute("PRAGMA secure_delete = ON")
         # Journal-mode conversion is the one operation SQLite does not retry
         # through the busy handler: a concurrent first-open holding the write
         # lock makes this pragma fail immediately with 'database is locked'.
@@ -346,7 +364,21 @@ class Store:
                 entity = payload.get("entity")
                 prov = payload.get("provenance")
                 if entity and prov in PROVENANCES:
-                    reporter = payload.get("reporter")
+                    # The journal is not the only evidence: an entity known
+                    # through observation has witnessed accounts even when no
+                    # introduced event exists or the event is mere hearsay.
+                    # The strongest claim wins, exactly as it does live.
+                    strongest_acc = self.conn.execute(
+                        "SELECT provenance, reporter FROM accounts WHERE nametag = ?",
+                        (entity,),
+                    ).fetchall()
+                    best, best_reporter = prov, payload.get("reporter")
+                    for acc_row in strongest_acc:
+                        strength = PROVENANCE_STRENGTH.get(acc_row["provenance"], 0)
+                        if strength > PROVENANCE_STRENGTH[best]:
+                            best, best_reporter = acc_row["provenance"], acc_row["reporter"]
+                    prov = best
+                    reporter = best_reporter
                     if reporter is not None:
                         exists = self.conn.execute(
                             "SELECT 1 FROM nametags WHERE uuid = ?", (reporter,)
@@ -357,6 +389,28 @@ class Store:
                         "UPDATE nametags SET provenance = ?, reporter = ?"
                         " WHERE uuid = ? AND provenance IS NULL",
                         (prov, reporter, entity),
+                    )
+            # Entities the journal never introduced — pure observations —
+            # still carry witnessed evidence in their accounts.
+            for ent_row in self.conn.execute(
+                "SELECT uuid FROM nametags WHERE provenance IS NULL"
+            ).fetchall():
+                strongest = self.conn.execute(
+                    "SELECT provenance, reporter FROM accounts WHERE nametag = ?"
+                    " ORDER BY first_seen",
+                    (ent_row["uuid"],),
+                ).fetchall()
+                best = None
+                for acc_row in strongest:
+                    if best is None or (
+                        PROVENANCE_STRENGTH.get(acc_row["provenance"], 0)
+                        > PROVENANCE_STRENGTH[best]
+                    ):
+                        best = acc_row["provenance"]
+                if best is not None:
+                    self.conn.execute(
+                        "UPDATE nametags SET provenance = ? WHERE uuid = ?",
+                        (best, ent_row["uuid"]),
                     )
 
     def close(self):
@@ -455,6 +509,8 @@ class Store:
     @_locked
     def resolve(self, platform: str, platform_id: str) -> dict | None:
         """Hot path: exact account token to entity. None on miss."""
+        platform = _norm_platform_read(platform)
+        platform_id = platform_id.strip()
         row = self.conn.execute(
             "SELECT a.uuid AS account_uuid, a.provenance, a.first_seen, a.last_seen,"
             "       n.* FROM accounts a JOIN nametags n ON n.uuid = a.nametag"
@@ -472,6 +528,18 @@ class Store:
         }
         return out
 
+    def _reporter_surface(self, reporter_uuid: str | None) -> dict | None:
+        """A reporter is a who, not a bare uuid — recall surfaces it resolved,
+        so the chain of custody is readable without a second round-trip."""
+        if reporter_uuid is None:
+            return None
+        row = self.conn.execute(
+            "SELECT uuid, name, kind FROM nametags WHERE uuid = ?", (reporter_uuid,)
+        ).fetchone()
+        if row is None:
+            return {"uuid": reporter_uuid, "name": None, "kind": None}
+        return {"uuid": row["uuid"], "name": row["name"], "kind": row["kind"]}
+
     @_locked
     def recall(self, ref: str) -> dict:
         """The full tag: everything known about one entity."""
@@ -483,14 +551,16 @@ class Store:
         # null means the knowledge predates provenance tracking or came
         # through observation too early to say — shown honestly as unknown.
         out["provenance"] = row["provenance"]
-        out["reporter"] = row["reporter"]
+        out["reporter"] = self._reporter_surface(row["reporter"])
+        if row["provenance"] == "reported" and row["reporter"] is None:
+            out["reporter_unavailable"] = True
         out["accounts"] = [
             {
                 "uuid": a["uuid"],
                 "platform": a["platform"],
                 "platform_id": a["platform_id"],
                 "provenance": a["provenance"],
-                "reporter": a["reporter"],
+                "reporter": self._reporter_surface(a["reporter"]),
                 "first_seen": a["first_seen"],
                 "last_seen": a["last_seen"],
             }
@@ -526,7 +596,7 @@ class Store:
                     "direction": direction,
                     "other": {"uuid": other["uuid"], "name": other["name"], "kind": other["kind"]},
                     "provenance": e["provenance"],
-                    "reporter": e["reporter"],
+                    "reporter": self._reporter_surface(e["reporter"]),
                     "first_seen": e["first_seen"],
                     "last_seen": e["last_seen"],
                 }
@@ -748,7 +818,7 @@ class Store:
         repeat. Always provenance=observed: the being witnessed this itself."""
         if kind is not None and kind not in KINDS:
             raise NametagError(f"unknown kind '{kind}'; valid: {', '.join(KINDS)}")
-        platform = _validated_id(platform, "platform")
+        platform = _validated_platform(platform)
         platform_id = _validated_id(platform_id, "platform_id")
         now = _now()
         acc = self.conn.execute(
@@ -887,10 +957,14 @@ class Store:
         platform/platform_id may both be omitted: a report does not always
         carry an account token, and a being known only by reputation still
         enters the collection — hearsay is honest when labelled. When a later
-        introduction arrives carrying an account and the exact name of such a
-        reputation-only entity, the account attaches to it in place: the
-        reputation gains a face, and no second row is ever forked. Accountless
-        duplicates can never be told apart or merged, so an exact same-name
+        introduction arrives carrying an account and the exact name of a
+        reputation-only entity, the account attaches to it in place — but only
+        down the trust ladder: the match must be a single stranger row, the
+        provenance asserted or observed, and the name unshared with any other
+        entity. self, owner, kin and familiar gain accounts only through an
+        explicit link; reported never moves identity; ambiguity is an error
+        naming the candidates, never a silent pick. Accountless duplicates can
+        never be told apart or merged, so an exact same-name accountless
         entity existing already is an error, not a second row."""
         if kind not in KINDS:
             raise NametagError(f"unknown kind '{kind}'; valid: {', '.join(KINDS)}")
@@ -906,7 +980,7 @@ class Store:
         reporter_uuid = self._reporter_for(provenance, reporter_ref)
         now = _now()
         if platform is not None:
-            platform = _validated_id(platform, "platform")
+            platform = _validated_platform(platform)
             platform_id = _validated_id(platform_id, "platform_id")
         if platform is None:
             # The guard must match resolution semantics exactly: resolution is
@@ -1017,14 +1091,15 @@ class Store:
             ).fetchone()
             out = self._compact(row)
             out["upgraded"] = True
+            if new_name:
+                shared = self._same_name_uuids(new_name, exclude=entity_uuid)
+                if shared:
+                    out["same_name"] = shared
             return out
-        # The reputation gains a face: an exact same-name entity carrying no
-        # accounts is not a stranger to re-create — it is the being this
-        # account belongs to, and the name equality in the introduction IS the
-        # claim of sameness. Fresh-creating here would silently fork one being
-        # into two rows that can never be told apart and never be merged —
-        # the worst outcome a social memory can produce by default. The
-        # accountless-duplicate guard already guarantees this match is unique.
+        # The reputation gains a face — but only down the trust ladder below.
+        # The claim of sameness in a name equality is exactly as strong as the
+        # provenance carrying it, and identity capture through a namesake is
+        # the one outcome worse than a fork.
         matches = self.conn.execute(
             "SELECT n.* FROM nametags n"
             " WHERE n.name IS NOT NULL AND lower(n.name) = lower(?)"
@@ -1088,6 +1163,15 @@ class Store:
                     (_uuid(), entity_uuid, platform, platform_id,
                      provenance, reporter_uuid, now, now),
                 )
+                ent_prov = match["provenance"]
+                if ent_prov is None or (
+                    PROVENANCE_STRENGTH[provenance] > PROVENANCE_STRENGTH[ent_prov]
+                ):
+                    self.conn.execute(
+                        "UPDATE nametags SET provenance = ?, reporter = ? WHERE uuid = ?",
+                        (provenance, reporter_uuid if provenance == "reported" else None,
+                         entity_uuid),
+                    )
                 payload = {
                     "entity": entity_uuid,
                     "name": name,
@@ -1170,7 +1254,7 @@ class Store:
             raise NametagError(
                 f"unknown provenance '{provenance}'; valid: {', '.join(PROVENANCES)}"
             )
-        platform = _validated_id(platform, "platform")
+        platform = _validated_platform(platform)
         platform_id = _validated_id(platform_id, "platform_id")
         row = self._find(ref)
         reporter_uuid = self._reporter_for(provenance, reporter_ref)
@@ -1206,6 +1290,18 @@ class Store:
                 (account_uuid, row["uuid"], platform, platform_id, provenance,
                  reporter_uuid, now, now),
             )
+            # A fresh account is fresh evidence about the being itself: the
+            # entity's provenance follows the strongest claim about it, here
+            # exactly as it does when an existing account strengthens.
+            ent_prov = row["provenance"]
+            if ent_prov is None or (
+                PROVENANCE_STRENGTH[provenance] > PROVENANCE_STRENGTH[ent_prov]
+            ):
+                self.conn.execute(
+                    "UPDATE nametags SET provenance = ?, reporter = ? WHERE uuid = ?",
+                    (provenance, reporter_uuid if provenance == "reported" else None,
+                     row["uuid"]),
+                )
             self._event(
                 "linked",
                 {
@@ -1358,7 +1454,7 @@ class Store:
         else:
             acc = self.conn.execute(
                 "SELECT * FROM accounts WHERE platform = ? AND platform_id = ?",
-                (platform, platform_id),
+                (_norm_platform_read(platform), platform_id.strip()),
             ).fetchone()
         if not acc:
             raise NametagError("no such account")
@@ -1376,7 +1472,6 @@ class Store:
                 " use forget_entity with the uuid"
             )
         with self.conn:
-            self.conn.execute("PRAGMA secure_delete = ON")
             self.conn.execute("DELETE FROM accounts WHERE uuid = ?", (acc["uuid"],))
             self._event(
                 "unlinked",
@@ -1417,7 +1512,6 @@ class Store:
         if not edge:
             raise NametagError("no such edge")
         with self.conn:
-            self.conn.execute("PRAGMA secure_delete = ON")
             self.conn.execute("DELETE FROM edges WHERE uuid = ?", (edge["uuid"],))
             self._event("unrelated", {"edge": edge["uuid"]})
         self._checkpoint_quietly()
@@ -1434,7 +1528,6 @@ class Store:
         if not note:
             raise NametagError("no such note")
         with self.conn:
-            self.conn.execute("PRAGMA secure_delete = ON")
             self.conn.execute("DELETE FROM notes WHERE uuid = ?", (note_uuid,))
             self._event(
                 "note_forgotten", {"entity": note["nametag"], "note": note_uuid}
@@ -1442,30 +1535,49 @@ class Store:
         self._checkpoint_quietly()
         return {"forgotten": True, "note": note_uuid}
 
-    def _checkpoint_quietly(self):
+    def _checkpoint_quietly(self) -> bool:
         """Best-effort WAL truncation after a forgetting. Another open session
         can hold the checkpoint back; the removal stands either way, and the
-        residue in the wal is a documented limitation, not a failure."""
+        residue in the wal is a documented limitation, not a failure. Runs on
+        a short timeout — the store lock is held, and making a remover wait
+        ten seconds for a cosmetic truncation is the wrong trade. Returns
+        whether the truncation completed."""
+        completed = False
         try:
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("PRAGMA busy_timeout = 200")
+            row = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            completed = row is not None and not row[0]
         except sqlite3.OperationalError:
             pass
+        finally:
+            self.conn.execute("PRAGMA busy_timeout = 10000")
+        return completed
 
-    def _redact_in(self, value, needles: list[str]):
-        """Replace every occurrence of forgotten content in a journal payload,
-        recursively. The journal is append-only audit — but a forgetting that
-        leaves the person's name and handles in the log is not a forgetting,
-        so this is the one exception, and it is total within the payload."""
-        if isinstance(value, str):
-            for needle in needles:
-                if needle:
-                    value = value.replace(needle, "[forgotten]")
-            return value
-        if isinstance(value, dict):
-            return {k: self._redact_in(v, needles) for k, v in value.items()}
-        if isinstance(value, list):
-            return [self._redact_in(v, needles) for v in value]
-        return value
+    # Keys in event payloads that carry outsider-influenced content. The
+    # redaction below overwrites these values wholesale inside the forgotten
+    # entity's own events — never by substring, never in anyone else's
+    # history, never touching uuids, types or times.
+    JOURNAL_CONTENT_KEYS = ("name", "previous", "input_name", "platform_id")
+
+    def _redact_event_payload(self, payload: dict, entity_uuid: str) -> dict:
+        """Structural redaction of one journal payload. Only events whose
+        entity IS the forgotten uuid — or whose edge endpoints include it —
+        are touched at all; inside those, only the content keys are blanked.
+        Substring replacement is out of the question: a one-character name
+        or handle would rewrite other people's names and uuids in their own
+        history, and the outsider chooses the name."""
+        touches = (
+            payload.get("entity") == entity_uuid
+            or payload.get("subject") == entity_uuid
+            or payload.get("object") == entity_uuid
+        )
+        if not touches:
+            return payload
+        out = dict(payload)
+        for key in self.JOURNAL_CONTENT_KEYS:
+            if key in out and isinstance(out[key], str):
+                out[key] = "[forgotten]"
+        return out
 
     @_locked
     def forget_entity(self, entity_uuid: str) -> dict:
@@ -1486,28 +1598,7 @@ class Store:
                 f"the {row['to_self']} row is the frame of reference itself"
                 " and cannot be forgotten"
             )
-        # Collect everything that must leave the journal BEFORE deleting:
-        # every name the entity ever carried, every handle it ever used.
-        needles = set()
-        if row["name"]:
-            needles.add(row["name"])
-        for ev in self.conn.execute(
-            "SELECT payload FROM events WHERE type = 'named'"
-        ).fetchall():
-            try:
-                payload = json.loads(ev["payload"])
-            except (ValueError, TypeError):
-                continue
-            if payload.get("entity") == entity_uuid:
-                for key in ("name", "previous"):
-                    if payload.get(key):
-                        needles.add(payload[key])
-        for acc in self.conn.execute(
-            "SELECT platform_id FROM accounts WHERE nametag = ?", (entity_uuid,)
-        ).fetchall():
-            needles.add(acc["platform_id"])
         with self.conn:
-            self.conn.execute("PRAGMA secure_delete = ON")
             # Other rows' hearsay chains pointing here must not dangle; the
             # provenance stays 'reported' — the source being forgotten does
             # not retroactively un-report the claim.
@@ -1523,22 +1614,20 @@ class Store:
             self.conn.execute("DELETE FROM notes WHERE nametag = ?", (entity_uuid,))
             self.conn.execute("DELETE FROM accounts WHERE nametag = ?", (entity_uuid,))
             self.conn.execute("DELETE FROM nametags WHERE uuid = ?", (entity_uuid,))
-            # Redact the journal: acts and times survive, content does not.
-            needle_list = sorted(needles, key=len, reverse=True)
+            # Redact the journal structurally: only this entity's own events,
+            # only the content keys, values overwritten wholesale. Everyone
+            # else's history stays byte-identical.
             for ev in self.conn.execute("SELECT uuid, payload FROM events").fetchall():
-                if entity_uuid not in ev["payload"] and not any(
-                    n and n in ev["payload"] for n in needle_list
-                ):
-                    continue
                 try:
                     payload = json.loads(ev["payload"])
                 except (ValueError, TypeError):
                     continue
-                redacted = self._redact_in(payload, needle_list)
-                self.conn.execute(
-                    "UPDATE events SET payload = ? WHERE uuid = ?",
-                    (json.dumps(redacted), ev["uuid"]),
-                )
+                redacted = self._redact_event_payload(payload, entity_uuid)
+                if redacted is not payload:
+                    self.conn.execute(
+                        "UPDATE events SET payload = ? WHERE uuid = ?",
+                        (json.dumps(redacted), ev["uuid"]),
+                    )
             self._event("entity_forgotten", {"entity": entity_uuid})
         self._checkpoint_quietly()
         return {"forgotten": True, "entity": entity_uuid}

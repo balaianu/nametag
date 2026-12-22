@@ -7,7 +7,7 @@ account itself. And recall hid the reporter, so a rumor read as fact.
 
 import pytest
 
-from nametag.store import NametagError, Store
+from nametag.store import Store
 
 
 @pytest.fixture
@@ -18,8 +18,8 @@ def store(tmp_path):
 
 
 def test_observe_strengthens_reported_account(store):
-    ent = store.introduce("github", "v-gh", "Vesna", "human",
-                          provenance="reported", reporter_ref="owner")
+    store.introduce("github", "v-gh", "Vesna", "human",
+                    provenance="reported", reporter_ref="owner")
     store.observe("github", "v-gh")
     acc = store.resolve("github", "v-gh")
     assert acc["account"]["provenance"] == "observed"
@@ -103,15 +103,19 @@ def test_strengthening_clears_reporter_for_observed(store):
 
 def test_backfill_migration_fills_entity_provenance(tmp_path):
     # simulate a pre-migration database: nametags without provenance columns
-    import sqlite3, json
+    import json
+    import sqlite3
     db = tmp_path / "old.db"
     conn = sqlite3.connect(str(db))
-    conn.execute("CREATE TABLE nametags (uuid TEXT PRIMARY KEY, kind TEXT, to_self TEXT, name TEXT, bio TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE nametags (uuid TEXT PRIMARY KEY, kind TEXT, to_self TEXT,"
+        " name TEXT, bio TEXT, created_at TEXT)")
     conn.execute("CREATE TABLE events (uuid TEXT, type TEXT, payload TEXT, created_at TEXT)")
     conn.execute("INSERT INTO nametags VALUES ('e1','human',NULL,'Rumor',NULL,'2025-01-01')")
-    conn.execute("INSERT INTO nametags VALUES ('owner-uuid','human','owner','Owner',NULL,'2025-01-01')")
+    conn.execute("INSERT INTO nametags VALUES ('owner-uuid','human','owner',"
+        "'Owner',NULL,'2025-01-01')")
     conn.execute("INSERT INTO events VALUES ('ev1','introduced',?, '2025-01-01')",
-                 (json.dumps({"entity": "e1", "provenance": "reported", "reporter": "owner-uuid"}),))
+                 (json.dumps({"entity": "e1", "provenance": "reported",
+                              "reporter": "owner-uuid"}),))
     conn.commit()
     conn.close()
     # opening with new code must not crash and must backfill
