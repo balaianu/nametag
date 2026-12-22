@@ -73,7 +73,7 @@ def test_migration_backup_created(tmp_path):
     conn.execute("CREATE TABLE nametags (uuid TEXT PRIMARY KEY, kind TEXT, to_self TEXT,"
         " name TEXT, bio TEXT, created_at TEXT)")
     conn.execute("INSERT INTO nametags VALUES ('e1','human',NULL,'Vesna',NULL,'2025-01-01')")
-    conn.execute("INSERT INTO accounts (uuid TEXT PRIMARY KEY, nametag TEXT, platform TEXT,"
+    conn.execute("CREATE TABLE accounts (uuid TEXT PRIMARY KEY, nametag TEXT, platform TEXT,"
         " platform_id TEXT, provenance TEXT, first_seen TEXT, last_seen TEXT)")
     conn.execute("INSERT INTO accounts VALUES ('a1','e1','GitHub','v-gh','observed',"
         "'2025-01-01','2025-01-01')")
@@ -84,3 +84,56 @@ def test_migration_backup_created(tmp_path):
     assert backups, "pre-migration backup must exist"
     assert backups[0].stat().st_mode & 0o777 == 0o600
     s.close()
+
+
+def test_repeat_open_handles_late_mixed_case_writes(store, tmp_path):
+    # a v0.3.2 server still running writes mixed case AFTER migration day —
+    # the next open must clean up again without complaint
+    store.introduce("github", "v-gh", "Vesna", "human")
+    store.close()
+    import sqlite3 as sq
+    conn = sq.connect(str(tmp_path / "test.db"))
+    conn.execute(
+        "INSERT INTO accounts VALUES ('late-uuid',"
+        " (SELECT uuid FROM nametags WHERE name = 'Vesna'),"
+        " 'Mastodon', '@v@fedi', 'observed', NULL, '2025-01-01', '2025-01-01')"
+    )
+    conn.commit()
+    conn.close()
+    s2 = Store(tmp_path / "test.db")
+    rows = s2.conn.execute(
+        "SELECT platform FROM accounts WHERE platform_id = '@v@fedi'"
+    ).fetchall()
+    assert rows[0]["platform"] == "mastodon"
+    s2.close()
+
+
+def test_cross_entity_collision_journaled_once(store, tmp_path):
+    # craft the fork: two entities, same account, case-drifted platforms
+    a = store.introduce("github", "shared", "Aster", "human")
+    b = store.introduce("telegram", "b-tg", "Bryn", "human")
+    store.conn.execute(
+        "UPDATE accounts SET platform = 'GitHub' WHERE nametag = ?",
+        (a["uuid"],),
+    )
+    store.conn.execute(
+        "INSERT INTO accounts (uuid, nametag, platform, platform_id, provenance,"
+        " first_seen, last_seen) VALUES ('fork-acc', ?, 'github', 'shared',"
+        " 'observed', '2025-01-01', '2025-01-01')",
+        (b["uuid"],),
+    )
+    store.conn.commit()
+    store.close()
+    s2 = Store(tmp_path / "test.db")
+    evts = s2.events(type_="platform_case_collision")
+    assert len(evts) == 1
+    assert set(evts[0]["payload"]["variants"]) == {"GitHub", "github"}
+    s2.close()
+    # a third open must not re-journal the same collision
+    s3 = Store(tmp_path / "test.db")
+    assert len(s3.events(type_="platform_case_collision")) == 1
+    # the fork stays repairable: both rows still exist, reachable by uuid
+    assert s3.conn.execute(
+        "SELECT COUNT(*) c FROM accounts WHERE platform_id = 'shared'"
+    ).fetchone()["c"] == 2
+    s3.close()

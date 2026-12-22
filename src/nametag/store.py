@@ -16,6 +16,7 @@ Design notes:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid as uuidlib
@@ -319,6 +320,12 @@ class Store:
         # timeout, because waiting there could deadlock. Acquiring the write
         # lock at BEGIN moves the wait to a point where patience is possible.
         self.conn.isolation_level = "IMMEDIATE"
+        # A database that already holds a life deserves a copy of itself
+        # before new code first rewrites any of it. Detected here, before the
+        # migration transaction opens; the copy is made inside _migrate at
+        # the moment a migration step actually has work to do.
+        self._preexisting = self.db_path.exists() and self.db_path.stat().st_size > 0
+        self._migration_backed_up = False
         with self.conn:
             self.conn.executescript(SCHEMA)
             self._migrate()
@@ -326,6 +333,36 @@ class Store:
             self._bootstrap()
         if os.name != "nt" and self.db_path.exists():
             os.chmod(self.db_path, 0o600)
+
+    def _migration_backup(self):
+        """One owner-only copy beside the database, taken before the first
+        migration write this open. Repeat case-fixups in later opens — an
+        old server can keep writing mixed case — do not re-copy: the backup
+        is a before-migration snapshot, not a changelog."""
+        if self._migration_backed_up or not self._preexisting:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        dest = self.db_path.with_name(f"{self.db_path.name}.backup-{stamp}")
+        target = sqlite3.connect(str(dest))
+        try:
+            self.conn.backup(target)
+        finally:
+            target.close()
+        if os.name != "nt":
+            os.chmod(dest, 0o600)
+        self._migration_backed_up = True
+
+    def _alter_add(self, table: str, column_def: str):
+        """ALTER TABLE ADD COLUMN tolerant of a concurrent first-open running
+        the same migration — there is no IF NOT EXISTS for columns, so the
+        loser's duplicate-column error is proof the column exists, not a
+        failure. This is the same race bootstrap solves with INSERT OR
+        IGNORE, one layer down."""
+        try:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
 
     def _migrate(self):
         """Schema evolution for existing collections. CREATE TABLE IF NOT
@@ -342,18 +379,16 @@ class Store:
             for row in self.conn.execute("PRAGMA table_info(accounts)").fetchall()
         }
         if "reporter" not in cols:
-            self.conn.execute(
-                "ALTER TABLE accounts ADD COLUMN reporter TEXT REFERENCES nametags(uuid)"
-            )
+            self._migration_backup()
+            self._alter_add("accounts", "reporter TEXT REFERENCES nametags(uuid)")
         ncols = {
             row[1]
             for row in self.conn.execute("PRAGMA table_info(nametags)").fetchall()
         }
         if "provenance" not in ncols:
-            self.conn.execute("ALTER TABLE nametags ADD COLUMN provenance TEXT")
-            self.conn.execute(
-                "ALTER TABLE nametags ADD COLUMN reporter TEXT REFERENCES nametags(uuid)"
-            )
+            self._migration_backup()
+            self._alter_add("nametags", "provenance TEXT")
+            self._alter_add("nametags", "reporter TEXT REFERENCES nametags(uuid)")
             for ev in self.conn.execute(
                 "SELECT payload FROM events WHERE type = 'introduced' ORDER BY created_at, rowid"
             ).fetchall():
@@ -412,6 +447,80 @@ class Store:
                         "UPDATE nametags SET provenance = ? WHERE uuid = ?",
                         (best, ent_row["uuid"]),
                     )
+        self._migrate_platform_case()
+
+    def _migrate_platform_case(self):
+        """Lowercase stored platform names; merge what provably is one account.
+
+        Runs at every open, not once: a pre-fix server still running in
+        another session can write mixed case after any migration day. Rows
+        are grouped by (lowercased platform, platform id). Lone rows simply
+        lowercase. Colliding rows inside ONE entity are the same account
+        twice — merged without guessing: earliest first_seen, latest
+        last_seen, strongest provenance with its reporter. Collisions across
+        entities are genuine forks and stay in place, journaled once per
+        pair so doctor can surface them and a human can repair them with
+        unlink by account uuid."""
+        rows = self.conn.execute(
+            "SELECT * FROM accounts WHERE platform != lower(platform)"
+        ).fetchall()
+        if not rows:
+            return
+        self._migration_backup()
+        groups = {}
+        for acc in self.conn.execute("SELECT * FROM accounts").fetchall():
+            groups.setdefault((acc["platform"].lower(), acc["platform_id"]), []).append(acc)
+        for (low_plat, pid), members in groups.items():
+            if len(members) == 1:
+                only = members[0]
+                if only["platform"] != low_plat:
+                    self.conn.execute(
+                        "UPDATE accounts SET platform = ? WHERE uuid = ?",
+                        (low_plat, only["uuid"]),
+                    )
+                continue
+            entities = {m["nametag"] for m in members}
+            if len(entities) == 1:
+                # Same entity, same account, written twice by case drift:
+                # merge is arithmetic, not judgment.
+                survivor = max(
+                    members,
+                    key=lambda m: PROVENANCE_STRENGTH.get(m["provenance"], 0),
+                )
+                first = min(m["first_seen"] for m in members)
+                last = max(m["last_seen"] for m in members)
+                losers = [m for m in members if m["uuid"] != survivor["uuid"]]
+                for loser in losers:
+                    self.conn.execute(
+                        "DELETE FROM accounts WHERE uuid = ?", (loser["uuid"],)
+                    )
+                self.conn.execute(
+                    "UPDATE accounts SET platform = ?, first_seen = ?, last_seen = ?"
+                    " WHERE uuid = ?",
+                    (low_plat, first, last, survivor["uuid"]),
+                )
+                continue
+            # Cross-entity collision: a genuine fork. The mixed-case rows
+            # stay reachable by account uuid for repair; journal once per
+            # pair so repeat opens do not flood the log.
+            mixed = sorted({m["platform"] for m in members if m["platform"] != low_plat})
+            if not mixed:
+                continue
+            already = self.conn.execute(
+                "SELECT 1 FROM events WHERE type = 'platform_case_collision'"
+                " AND payload LIKE ?",
+                (f'%"{low_plat}"%',),
+            ).fetchone()
+            if not already:
+                self._event(
+                    "platform_case_collision",
+                    {
+                        "platform": low_plat,
+                        "platform_id": pid,
+                        "variants": sorted({m["platform"] for m in members}),
+                        "accounts": [m["uuid"] for m in members],
+                    },
+                )
 
     def close(self):
         self.conn.close()
