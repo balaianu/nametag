@@ -82,7 +82,11 @@ def test_migration_backup_created(tmp_path):
     s = Store(db)
     backups = list(tmp_path.glob("b.db.pre-migration-*"))
     assert backups, "pre-migration backup must exist"
-    assert backups[0].stat().st_mode & 0o777 == 0o600
+    import os
+    if os.name != "nt":
+        # permission bits are a POSIX fact; Windows scopes through the
+        # profile ACLs and the chmod is deliberately skipped there
+        assert backups[0].stat().st_mode & 0o777 == 0o600
     s.close()
 
 
