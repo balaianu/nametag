@@ -223,4 +223,4 @@ python -m pytest tests/
 ruff check src tests
 ```
 
-MIT licensed.
+MIT licensed. If this spared you a second first meeting: [buy me a coffee](https://buymeacoffee.com/balaianu).
